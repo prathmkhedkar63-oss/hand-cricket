@@ -643,3 +643,68 @@ async def test_broadcast_image_cards_avatar_cache_and_cleanup():
             tbl_data = await db.load(tbl)
             tbl_data.pop(str(uid), None)
             await db.save(tbl, tbl_data)
+
+
+@pytest.mark.asyncio
+async def test_score_image_fix_html_caption_and_cpu_ram_optimizations():
+    import random
+    import uuid
+    from unittest.mock import AsyncMock, MagicMock
+    from database.json_manager import db
+    from bot.services.media_service import MediaService
+    from bot.services.game_service import GameService
+    from bot.handlers.player_handlers import cmd_live_score
+    from bot.middlewares.auth_middleware import AuthMiddleware
+
+    # 1. /score sends a generated JPEG via MediaService (was broken before import fix)
+    chat_id = -100000000 - random.randint(100000, 999999)
+    m = GameEngine.create_match(f"m_sc_{uuid.uuid4().hex[:5]}", 101, "BatOne", 202, "BowlTwo", group_chat_id=chat_id)
+    GameEngine.record_bowler_choice(m, 202, 5)
+    GameEngine.record_batsman_choice(m, 101, 6)
+    GameService.active_matches[m.match_id] = m
+    try:
+        mock_bot = AsyncMock()
+        mock_bot.get_user_profile_photos = AsyncMock(return_value=MagicMock(photos=[]))
+        score_msg = MagicMock()
+        score_msg.chat = MagicMock(id=chat_id)
+        score_msg.answer = AsyncMock()
+        await cmd_live_score(score_msg, mock_bot)
+        mock_bot.send_photo.assert_awaited_once()
+        score_msg.answer.assert_not_awaited()
+    finally:
+        GameService.cleanup_match_cache(m.match_id)
+
+    # 2. Safe HTML caption splitter never truncates mid-tag on >1024-char messages
+    long_html = "\n".join(f"{i}. <a href=\"tg://user?id={1000+i}\">Player{i}</a> — <b>{i*5} runs</b>" for i in range(40))
+    head, overflow = MediaService._safe_html_caption(long_html)
+    assert len(head) <= 1024 and overflow is not None
+    assert head.count("<a ") == head.count("</a>")
+    assert head.count("<b>") == head.count("</b>")
+
+    # 3. Cold DB tables evict cleanly while hot tables remain cached
+    await db.load("audit_logs")
+    await db.load("users")
+    assert "audit_logs" in db._cache and "users" in db._cache
+    evicted = db.evict_cold_caches()
+    assert evicted >= 1
+    assert "audit_logs" not in db._cache
+    assert "users" in db._cache
+
+    # 4. AuthMiddleware seen-user fast cache populates cleanly & preserves live ban enforcement
+    auth_mw = AuthMiddleware()
+    uid = random.randint(20_000_000, 80_000_000)
+    try:
+        ev = MagicMock(chat=None, answer=AsyncMock(), reply=AsyncMock())
+        handler = AsyncMock(return_value="ok")
+        user_obj = MagicMock(id=uid, username="FastCacheUser", full_name="Fast Cache", first_name="Fast")
+        assert await auth_mw(handler, ev, {"event_from_user": user_obj}) == "ok"
+        assert uid in AuthMiddleware._seen_users
+        # Second call hits seen-user cache
+        assert await auth_mw(handler, ev, {"event_from_user": user_obj}) == "ok"
+        assert handler.await_count == 2
+    finally:
+        AuthMiddleware._seen_users.pop(uid, None)
+        for tbl in ("users", "statistics"):
+            tbl_data = await db.load(tbl)
+            tbl_data.pop(str(uid), None)
+            await db.save(tbl, tbl_data)

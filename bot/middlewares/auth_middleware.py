@@ -1,5 +1,6 @@
+from collections import OrderedDict
 import time
-from typing import Callable, Dict, Any, Awaitable, Optional
+from typing import Callable, Dict, Any, Awaitable, Optional, Tuple
 from aiogram import BaseMiddleware
 from aiogram.types import TelegramObject, User, Message, CallbackQuery
 from bot.services.stats_service import StatsService
@@ -64,6 +65,9 @@ class AuthMiddleware(BaseMiddleware):
     """
     _known_groups: set = set()
     _groups_hydrated: bool = False
+    _seen_users: "OrderedDict[int, Tuple[float, str]]" = OrderedDict()
+    MAX_SEEN_USERS: int = 150
+    SEEN_USER_TTL: float = 120.0
 
     async def __call__(
         self,
@@ -94,11 +98,26 @@ class AuthMiddleware(BaseMiddleware):
             full_or_first = getattr(user, "full_name", None)
             if not isinstance(full_or_first, str) or not full_or_first.strip():
                 full_or_first = user.first_name if isinstance(getattr(user, "first_name", None), str) else ""
-            user_info = await StatsService.get_or_create_user(
-                user_id=user.id,
-                username=user.username,
-                first_name=full_or_first
-            )
+            now = time.time()
+            seen_key = f"{user.username or ''}|{full_or_first}"
+            cached_seen = AuthMiddleware._seen_users.get(user.id)
+            user_info = None
+            if cached_seen and (now - cached_seen[0]) < AuthMiddleware.SEEN_USER_TTL and cached_seen[1] == seen_key:
+                users_map = await db.load("users")
+                user_info = users_map.get(str(user.id))
+                if user_info is not None:
+                    AuthMiddleware._seen_users.move_to_end(user.id)
+
+            if user_info is None:
+                user_info = await StatsService.get_or_create_user(
+                    user_id=user.id,
+                    username=user.username,
+                    first_name=full_or_first
+                )
+                AuthMiddleware._seen_users[user.id] = (now, seen_key)
+                AuthMiddleware._seen_users.move_to_end(user.id)
+                while len(AuthMiddleware._seen_users) > AuthMiddleware.MAX_SEEN_USERS:
+                    AuthMiddleware._seen_users.popitem(last=False)
             if user_info.get("is_banned"):
                 if isinstance(event, CallbackQuery):
                     await event.answer("🚫 Your account has been banned from this bot.", show_alert=True)

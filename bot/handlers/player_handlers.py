@@ -12,6 +12,7 @@ from bot.services.stats_service import StatsService, resolve_player_name, format
 from bot.services.tournament_service import TournamentService
 from bot.services.solo_tournament_service import SoloTournamentService
 from bot.services.game_service import GameService
+from bot.services.media_service import MediaService
 from bot.middlewares.auth_middleware import is_admin_user
 from game_engine.models import MatchStatus
 from game_engine.scoreboard import ScoreboardFormatter
@@ -807,16 +808,19 @@ async def cmd_live_score(message: Message, bot: Bot):
     if inn_obj:
         try:
             from game_engine.scoreboard_image import ScoreboardImageGenerator
+            bat_av = await MediaService.get_user_avatar_bytes(bot, inn_obj.batsman_id)
             img_bytes = await asyncio.to_thread(
                 ScoreboardImageGenerator.render_over_card,
                 target_match,
                 inn_obj,
-                title_override=f"LIVE SCORECARD • INN {inn_obj.innings_num}"
+                f"LIVE SCORECARD • INN {inn_obj.innings_num}",
+                {inn_obj.batsman_id: bat_av},
             )
             await MediaService.send_generated_image(bot, chat_id, img_bytes, "live_scorecard.jpg", sb)
             return
-        except Exception:
-            pass
+        except Exception as e:
+            import logging
+            logging.getLogger("player_handlers").warning(f"/score image error, falling back to text: {e}")
     await message.answer(sb, parse_mode="HTML")
 
 @router.message(Command("about"))

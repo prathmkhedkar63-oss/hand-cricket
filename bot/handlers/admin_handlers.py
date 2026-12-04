@@ -238,6 +238,18 @@ async def cmd_delete_bot_message(message: Message, bot: Bot):
     except Exception:
         pass
 
+def _get_process_ram_mb() -> Optional[float]:
+    """Reads current RSS memory in MB on Linux (/proc/self/status) or Unix rusage."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    kb = int(line.split()[1])
+                    return round(kb / 1024.0, 1)
+    except Exception:
+        pass
+    return None
+
 async def _build_system_health_report(bot: Optional[Bot] = None) -> str:
     """Performs a single lightweight health check across all bot, DB, API, engine, and asset subsystems."""
     from bot.services.game_service import GameService
@@ -347,9 +359,11 @@ async def _build_system_health_report(bot: Optional[Bot] = None) -> str:
         or os.environ.get("RENDER_EXTERNAL_URL")
         or os.environ.get("SPACE_HOST")
     )
+    ram_mb = _get_process_ram_mb()
+    ram_txt = f" • RAM: <b>{ram_mb} MB / 512 MB</b>" if ram_mb is not None else ""
     bg_line = (
         f"✅ Background: Keep-Alive {'On' if keep_alive_set else 'Local'} • "
-        f"Avatar Cache: {len(MediaService._avatar_cache)}/{MediaService.MAX_AVATAR_CACHE}"
+        f"Avatar Cache: {len(MediaService._avatar_cache)}/{MediaService.MAX_AVATAR_CACHE}{ram_txt}"
     )
 
     verdict = (

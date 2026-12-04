@@ -7,8 +7,13 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
+import gc
 import logging
 import os
+import sys
+import time
 import httpx
 import uvicorn
 from aiogram import Bot
@@ -25,7 +30,7 @@ logging.basicConfig(
 logger = logging.getLogger("main_runner")
 
 async def run_fastapi():
-    config = uvicorn.Config(app=app, host=settings.API_HOST, port=settings.API_PORT, log_level="info")
+    config = uvicorn.Config(app=app, host=settings.API_HOST, port=settings.API_PORT, log_level="warning", access_log=False)
     server = uvicorn.Server(config)
     logger.info(f"Starting FastAPI Server on {settings.API_HOST}:{settings.API_PORT}")
     await server.serve()
@@ -96,16 +101,40 @@ async def keep_alive_worker():
             await asyncio.sleep(600)  # Every 10 minutes (keeps Render free tier awake)
 
 async def memory_cleanup_worker():
-    """Periodically prunes bounded in-memory image/avatar caches and collects garbage for Render 512MB RAM."""
+    """Periodically prunes cold DB/avatar/toss/middleware caches and trims glibc arenas for Render 512MB RAM."""
     from bot.services.media_service import MediaService
+    from bot.middlewares.auth_middleware import AuthMiddleware
+    from bot.handlers.player_handlers import _active_tosses
     while True:
         await asyncio.sleep(1200)  # Every 20 minutes
         try:
-            MediaService.prune_caches(force_gc=True)
+            now = time.time()
+            MediaService.prune_caches(force_gc=False)
+            db.evict_cold_caches()
+
+            # Prune expired seen-user cache and stale coin tosses
+            expired_seen = [uid for uid, (ts, _) in AuthMiddleware._seen_users.items() if now - ts > AuthMiddleware.SEEN_USER_TTL]
+            for uid in expired_seen:
+                AuthMiddleware._seen_users.pop(uid, None)
+            stale_toss = [k for k, v in _active_tosses.items() if now - v.get("created_at", 0) > 300]
+            for k in stale_toss:
+                _active_tosses.pop(k, None)
+
+            gc.collect()
+            if sys.platform.startswith("linux"):
+                try:
+                    ctypes.CDLL("libc.so.6").malloc_trim(0)
+                except Exception:
+                    pass
         except Exception as e:
             logger.debug(f"Memory cleanup error: {e}")
 
 async def main():
+    # Cap default thread pool executor to save thread stack/glibc arena RAM on 0.1 vCPU containers
+    loop = asyncio.get_running_loop()
+    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="jpl-worker")
+    loop.set_default_executor(executor)
+
     # 1. Initialize local tables & connect external PostgreSQL DB (if DATABASE_URL is set)
     db.initialize_tables()
     ext_connected = await db.init_external_db()

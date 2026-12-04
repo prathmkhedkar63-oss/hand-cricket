@@ -312,7 +312,10 @@ class SoloTournamentService:
                                 logger.error(f"Error sending 10s reminder: {e}")
                         break
 
-                await asyncio.sleep(1)
+                pending = [m for m in milestones if m not in notified and m < remaining]
+                next_target = max(pending) if pending else 0
+                now_rem = max(0.25, end_time - time.time() - next_target)
+                await asyncio.sleep(now_rem)
 
             # Launch tournament
             await cls._launch_solo_tournament(tournament_id, bot_instance)

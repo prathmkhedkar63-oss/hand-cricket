@@ -440,7 +440,7 @@ async def cmd_set_overs(message: Message):
     )
 
 @router.message(Command("teams"))
-async def cmd_view_teams(message: Message):
+async def cmd_view_teams(message: Message, bot: Optional[Bot] = None):
     tournaments = await db.load("tournaments")
     target_t = None
     for tid, t in tournaments.items():
@@ -455,24 +455,27 @@ async def cmd_view_teams(message: Message):
 
     teams_data = await HostTournamentService.get_teams(target_t["tournament_id"])
     text = format_teams_roster_card(target_t, teams_data)
-    try:
-        from game_engine.scoreboard_image import ScoreboardImageGenerator
-        from bot.services.media_service import MediaService
-        squad_bytes = await asyncio.to_thread(
-            ScoreboardImageGenerator.render_squads_card,
-            target_t["name"],
-            HostTournamentService.get_team_name(teams_data, "Team A"),
-            HostTournamentService.get_team_name(teams_data, "Team B"),
-            teams_data.get("Team A", []),
-            teams_data.get("Team B", []),
-            teams_data.get("captains", {}),
-            target_t.get("max_balls", 36) // 6,
-            teams_data.get("toss"),
-        )
-        await MediaService.send_generated_image(message.bot, message.chat.id, squad_bytes, "squads.jpg", text)
-        return
-    except Exception:
-        pass
+    bot_obj = bot or getattr(message, "bot", None)
+    if bot_obj is not None:
+        try:
+            from game_engine.scoreboard_image import ScoreboardImageGenerator
+            from bot.services.media_service import MediaService
+            squad_bytes = await asyncio.to_thread(
+                ScoreboardImageGenerator.render_squads_card,
+                target_t["name"],
+                HostTournamentService.get_team_name(teams_data, "Team A"),
+                HostTournamentService.get_team_name(teams_data, "Team B"),
+                teams_data.get("Team A", []),
+                teams_data.get("Team B", []),
+                teams_data.get("captains", {}),
+                target_t.get("max_balls", 36) // 6,
+                teams_data.get("toss"),
+            )
+            await MediaService.send_generated_image(bot_obj, message.chat.id, squad_bytes, "squads.jpg", text)
+            return
+        except Exception as e:
+            import logging
+            logging.getLogger("host_handlers").warning(f"/teams squads image fallback: {e}")
     await message.answer(text, parse_mode="HTML")
 
 @router.message(Command("start_match"))

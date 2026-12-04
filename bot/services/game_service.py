@@ -131,6 +131,7 @@ class GameService:
                 for mid, _ in completed[:len(completed) - max_completed_matches]:
                     matches_db.pop(mid, None)
                 await db.save("matches", matches_db)
+        db.evict_cold_caches()
 
     @classmethod
     def start_turn_timer(cls, match_id: str, role: str, bot: Bot, timeout_seconds: Optional[int] = None):
@@ -411,8 +412,8 @@ class GameService:
                 f"<i>Use /score anytime to view the live scorecard.</i>"
             )
             await MediaService.send_generated_image(bot, group_chat_id, vs_bytes, "match_vs.jpg", vs_caption)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"VS match start image fallback: {e}")
 
         # 2. Prompt the first bowler (or auto-bowl if Bot is bowling)
         await cls.prompt_bowler(match, bot)

@@ -134,20 +134,26 @@ class MediaService:
 
         if cached_id or (img_path and img_path.exists()):
             photo = cached_id or FSInputFile(str(img_path))
+            safe_cap, overflow = cls._safe_html_caption(caption)
             try:
                 msg = await bot.send_photo(
                     chat_id=chat_id,
                     photo=photo,
-                    caption=caption[:1024],
-                    reply_markup=reply_markup,
+                    caption=safe_cap,
+                    reply_markup=reply_markup if not overflow else None,
                     parse_mode="HTML"
                 )
                 # Cache Telegram's file_id after first upload for zero-bandwidth reuse
                 if not cached_id and getattr(msg, "photo", None):
                     cls._file_id_cache[image_key] = msg.photo[-1].file_id
+                if overflow:
+                    try:
+                        await bot.send_message(chat_id=chat_id, text=overflow, reply_markup=reply_markup, parse_mode="HTML")
+                    except Exception:
+                        pass
                 return msg
             except Exception as e:
-                logger.debug(f"send_photo fallback to text ({image_key}): {e}")
+                logger.warning(f"send_photo fallback to text ({image_key}): {e}")
 
         return await bot.send_message(
             chat_id=chat_id,
@@ -155,6 +161,33 @@ class MediaService:
             reply_markup=reply_markup,
             parse_mode="HTML"
         )
+
+    @staticmethod
+    def _safe_html_caption(caption: str, limit: int = 1000) -> Tuple[str, Optional[str]]:
+        """
+        Safely fits an HTML caption under Telegram's 1024-char photo caption limit
+        without slicing inside <...> HTML tags (which causes TelegramBadRequest).
+        Returns (caption_for_photo, optional_overflow_text).
+        """
+        if not caption or len(caption) <= 1024:
+            return caption, None
+        lines = caption.splitlines()
+        kept: List[str] = []
+        total = 0
+        split_idx = 0
+        for idx, line in enumerate(lines):
+            added = len(line) + (1 if kept else 0)
+            if total + added > limit:
+                split_idx = idx
+                break
+            kept.append(line)
+            total += added
+            split_idx = idx + 1
+        if kept and split_idx < len(lines):
+            return "\n".join(kept), "\n".join(lines[split_idx:])
+        import re
+        plain = re.sub(r"<[^>]+>", "", caption)
+        return plain[:limit], None
 
     @classmethod
     async def send_generated_image(
@@ -170,17 +203,29 @@ class MediaService:
         Delivers an in-memory generated JPEG directly to Telegram without storing it
         on disk or in the database. Falls back to plain text if send_photo fails.
         """
+        safe_cap, overflow = cls._safe_html_caption(caption)
         try:
             photo = BufferedInputFile(image_bytes, filename=filename)
-            return await bot.send_photo(
+            msg = await bot.send_photo(
                 chat_id=chat_id,
                 photo=photo,
-                caption=caption[:1024],
-                reply_markup=reply_markup,
+                caption=safe_cap,
+                reply_markup=reply_markup if not overflow else None,
                 parse_mode="HTML"
             )
+            if overflow:
+                try:
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=overflow,
+                        reply_markup=reply_markup,
+                        parse_mode="HTML"
+                    )
+                except Exception as ov_err:
+                    logger.warning(f"Overflow caption send error ({filename}): {ov_err}")
+            return msg
         except Exception as e:
-            logger.debug(f"send_generated_image fallback to text ({filename}): {e}")
+            logger.warning(f"send_generated_image fallback to text ({filename}): {e}")
             return await bot.send_message(
                 chat_id=chat_id,
                 text=caption,

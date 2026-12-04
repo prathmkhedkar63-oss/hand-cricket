@@ -167,16 +167,17 @@ def _draw_worm_chart(
                 draw.ellipse([wx - 5, wy - 5, wx + 5, wy + 5], fill=(220, 50, 65), outline=(255, 255, 255), width=1)
 
 
+@lru_cache(maxsize=1)
+def _base_gradient_strip() -> Image.Image:
+    strip = Image.new("RGB", (1, 64), (11, 16, 32))
+    for y in range(64):
+        t = y / 63.0
+        strip.putpixel((0, y), (int(10 + 12 * t), int(16 + 18 * t), int(34 + 30 * t)))
+    return strip
+
+
 def _draw_gradient_bg(width: int, height: int) -> Image.Image:
-    img = Image.new("RGB", (width, height), (11, 16, 32))
-    draw = ImageDraw.Draw(img)
-    for y in range(height):
-        t = y / max(1, height - 1)
-        r = int(10 + 12 * t)
-        g = int(16 + 18 * t)
-        b = int(34 + 30 * t)
-        draw.line([(0, y), (width, y)], fill=(r, g, b))
-    return img
+    return _base_gradient_strip().resize((width, height), Image.Resampling.BILINEAR)
 
 
 def _pill_color(token: str) -> Tuple[Tuple[int, int, int], Tuple[int, int, int]]:

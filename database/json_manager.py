@@ -59,10 +59,20 @@ class JSONDatabaseManager:
     }
 
     LOG_CAP_TABLES: Dict[str, int] = {
-        "ball_history": 2000,
-        "notifications": 500,
-        "audit_logs": 1000
+        "ball_history": 1000,
+        "notifications": 100,
+        "audit_logs": 300
     }
+    COLD_TABLES = {"audit_logs", "ball_history", "notifications", "reports", "leaderboard"}
+
+    def evict_cold_caches(self) -> int:
+        """Evicts cold admin/log tables from in-memory cache so RAM stays lean on Render Free Tier."""
+        removed = 0
+        for tbl in self.COLD_TABLES:
+            if tbl in self._cache:
+                self._cache.pop(tbl, None)
+                removed += 1
+        return removed
 
     def __init__(self, data_dir: Optional[Path] = None, backup_dir: Optional[Path] = None, database_url: Optional[str] = None):
         self.data_dir = data_dir or settings.DATA_DIR
@@ -128,7 +138,7 @@ class JSONDatabaseManager:
                     raise ValueError("DATABASE_URL still contains the placeholder [YOUR-PASSWORD]")
                 connect_kwargs: Dict[str, Any] = {
                     "min_size": 1,
-                    "max_size": 5,
+                    "max_size": 2,
                     "statement_cache_size": 0,  # Compatible with Supabase/PgBouncer transaction poolers
                 }
                 if "localhost" not in safe_host and "127.0.0.1" not in safe_host and "sslmode=" not in dsn:
@@ -212,7 +222,7 @@ class JSONDatabaseManager:
         try:
             with tempfile.NamedTemporaryFile("w", dir=self.data_dir, delete=False, encoding="utf-8") as tf:
                 temp_file = Path(tf.name)
-                json.dump(data, tf, indent=2, ensure_ascii=False)
+                json.dump(data, tf, separators=(",", ":"), ensure_ascii=False)
                 tf.flush()
                 os.fsync(tf.fileno())
             os.replace(temp_file, file_path)

@@ -21,8 +21,8 @@ class RateLimitMiddleware(BaseMiddleware):
         self.muted_until: Dict[int, float] = {}
         self.mute_notified: Dict[int, float] = {}
 
-    def _prune_stale(self, now: float):
-        if len(self.user_last_action) > 500:
+    def _prune_stale(self, now: float, force: bool = False):
+        if force or len(self.user_last_action) > 200:
             cutoff = now - 60.0
             stale = [uid for uid, ts in self.user_last_action.items() if ts < cutoff]
             for uid in stale:
