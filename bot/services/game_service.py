@@ -72,6 +72,7 @@ class GameService:
         cls._bot_human_bowl_history.pop(match_id, None)
         cls._bot_last_shot.pop(match_id, None)
         cls._last_prompt_msg_id.pop(match_id, None)
+        MediaService.prune_caches()
 
     @classmethod
     async def _delete_last_prompt(cls, match_id: str, chat_id: Optional[int], bot: Bot):
@@ -358,7 +359,11 @@ class GameService:
         wickets: int = 1,
         mode: str = "host",
         min_number: int = 0,
-        max_number: int = 6
+        max_number: int = 6,
+        team1_name: Optional[str] = None,
+        team2_name: Optional[str] = None,
+        team1_members: Optional[List[Dict[str, Any]]] = None,
+        team2_members: Optional[List[Dict[str, Any]]] = None,
     ) -> MatchState:
         match = GameEngine.create_match(
             match_id=match_id,
@@ -373,29 +378,39 @@ class GameService:
             wickets_per_innings=wickets,
             mode=mode,
             min_number=min_number,
-            max_number=max_number
+            max_number=max_number,
+            team1_name=team1_name,
+            team2_name=team2_name,
+            team1_members=team1_members,
+            team2_members=team2_members,
         )
 
         await cls.save_match(match)
 
-        # 1. Send single clean Match Start banner + caption (no separate Ball-0 scorecard spam)
+        # 1. Send single clean VS Match Start graphic + caption (zero Ball-0 scorecard spam)
         try:
+            from game_engine.scoreboard_image import ScoreboardImageGenerator
             p1_clean = match.player1_username.lstrip("@")
             p2_clean = match.player2_username.lstrip("@")
             bat_clean = match.current_batsman_username.lstrip("@")
             bowl_clean = match.current_bowler_username.lstrip("@")
-            await MediaService.send_video_or_animation(
-                bot=bot,
-                chat_id=group_chat_id,
-                video_key="on_ready",
-                caption=(
-                    f"⚔️ <b>JPL CRICKET BOT • MATCH STARTED!</b>\n\n"
-                    f"<b>{p1_clean}</b> VS <b>{p2_clean}</b> ({match.round_name})\n"
-                    f"🏏 Batting 1st: <b>{bat_clean}</b>\n"
-                    f"🎯 Bowling 1st: <b>{bowl_clean}</b>\n\n"
-                    f"<i>Use /score anytime to view the live scorecard.</i>"
-                )
+            av1, av2 = await asyncio.gather(
+                MediaService.get_user_avatar_bytes(bot, match.player1_id),
+                MediaService.get_user_avatar_bytes(bot, match.player2_id),
             )
+            vs_bytes = await asyncio.to_thread(
+                ScoreboardImageGenerator.render_versus_card,
+                match,
+                {match.player1_id: av1, match.player2_id: av2},
+            )
+            vs_caption = (
+                f"⚔️ <b>JPL CRICKET BOT • MATCH STARTED!</b>\n\n"
+                f"<b>{match.team1_name or p1_clean}</b> VS <b>{match.team2_name or p2_clean}</b> ({match.round_name})\n"
+                f"🏏 Batting 1st: <b>{bat_clean}</b>\n"
+                f"🎯 Bowling 1st: <b>{bowl_clean}</b>\n\n"
+                f"<i>Use /score anytime to view the live scorecard.</i>"
+            )
+            await MediaService.send_generated_image(bot, group_chat_id, vs_bytes, "match_vs.jpg", vs_caption)
         except Exception:
             pass
 
@@ -597,8 +612,28 @@ class GameService:
                     await MediaService.send_video_or_animation(bot, match.group_chat_id, "out", ball_text)
                 elif prev_runs < 100 <= ball.current_score:
                     await MediaService.send_video_or_animation(bot, match.group_chat_id, "100", ball_text)
+                    try:
+                        from game_engine.scoreboard_image import ScoreboardImageGenerator
+                        av = await MediaService.get_user_avatar_bytes(bot, ball.batsman_id)
+                        ms_bytes = await asyncio.to_thread(
+                            ScoreboardImageGenerator.render_milestone_card,
+                            ball.batsman_username, "💯 CENTURY!", f"{ball.current_score}* ({ball.ball_number} balls)", av
+                        )
+                        await MediaService.send_generated_image(bot, match.group_chat_id, ms_bytes, "milestone_100.jpg", f"👑 <b>CENTURY!</b> {ball.batsman_username.lstrip('@')} reaches <b>{ball.current_score}*</b>!")
+                    except Exception:
+                        pass
                 elif prev_runs < 50 <= ball.current_score:
                     await MediaService.send_video_or_animation(bot, match.group_chat_id, "50", ball_text)
+                    try:
+                        from game_engine.scoreboard_image import ScoreboardImageGenerator
+                        av = await MediaService.get_user_avatar_bytes(bot, ball.batsman_id)
+                        ms_bytes = await asyncio.to_thread(
+                            ScoreboardImageGenerator.render_milestone_card,
+                            ball.batsman_username, "🔥 HALF-CENTURY!", f"{ball.current_score}* ({ball.ball_number} balls)", av
+                        )
+                        await MediaService.send_generated_image(bot, match.group_chat_id, ms_bytes, "milestone_50.jpg", f"🔥 <b>FIFTY!</b> {ball.batsman_username.lstrip('@')} reaches <b>{ball.current_score}*</b>!")
+                    except Exception:
+                        pass
                 elif ball.runs_scored == 6:
                     await MediaService.send_video_or_animation(bot, match.group_chat_id, "6", ball_text)
                 elif ball.runs_scored == 4:
@@ -718,7 +753,14 @@ class GameService:
                     )
                     from game_engine.scoreboard_image import ScoreboardImageGenerator
                     from bot.keyboards.game_keyboards import get_match_end_keyboard
-                    card_bytes = await asyncio.to_thread(ScoreboardImageGenerator.render_match_card, match)
+                    avatar_ids = (
+                        [int(p["user_id"]) for p in list(match.solo_player_stats.values())[:4]]
+                        if match.is_solo_rotation and match.solo_player_stats
+                        else [match.player1_id, match.player2_id]
+                    )
+                    av_list = await asyncio.gather(*(MediaService.get_user_avatar_bytes(bot, uid) for uid in avatar_ids))
+                    avatars_map = dict(zip(avatar_ids, av_list))
+                    card_bytes = await asyncio.to_thread(ScoreboardImageGenerator.render_match_card, match, avatars_map)
                     await MediaService.send_generated_image(
                         bot,
                         match.group_chat_id,
@@ -792,7 +834,16 @@ class GameService:
                     f"📝 {(match.result_text or '').replace('@', '')}"
                 )
                 try:
-                    await MediaService.send_with_image(bot, t["group_chat_id"], "champion", champ_text)
+                    from game_engine.scoreboard_image import ScoreboardImageGenerator
+                    av = await MediaService.get_user_avatar_bytes(bot, match.winner_id or 0)
+                    champ_bytes = await asyncio.to_thread(
+                        ScoreboardImageGenerator.render_champion_card,
+                        t["name"],
+                        (match.winner_username or "Champion").lstrip("@"),
+                        (match.result_text or "Solo Cup Champion!").replace("@", ""),
+                        av,
+                    )
+                    await MediaService.send_generated_image(bot, t["group_chat_id"], champ_bytes, "champion.jpg", champ_text)
                 except Exception:
                     pass
                 return
@@ -845,7 +896,16 @@ class GameService:
                         f"Congratulations on winning the championship!"
                     )
                     try:
-                        await MediaService.send_with_image(bot, t["group_chat_id"], "champion", champ_text)
+                        from game_engine.scoreboard_image import ScoreboardImageGenerator
+                        av = await MediaService.get_user_avatar_bytes(bot, champ["user_id"])
+                        champ_bytes = await asyncio.to_thread(
+                            ScoreboardImageGenerator.render_champion_card,
+                            t["name"],
+                            champ["username"].lstrip("@"),
+                            "Tournament Champion!",
+                            av,
+                        )
+                        await MediaService.send_generated_image(bot, t["group_chat_id"], champ_bytes, "champion.jpg", champ_text)
                     except Exception:
                         pass
                 else:

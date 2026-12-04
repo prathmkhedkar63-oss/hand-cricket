@@ -94,6 +94,10 @@ class MatchState(BaseModel):
     max_number: int = 6
     max_balls: int = 36          # 0 for unlimited
     wickets_per_innings: int = 1 # Traditional 1v1 hand cricket is 1 wicket
+    team1_name: Optional[str] = None
+    team2_name: Optional[str] = None
+    team1_members: List[Dict[str, Any]] = Field(default_factory=list)
+    team2_members: List[Dict[str, Any]] = Field(default_factory=list)
     player_warnings: Dict[str, int] = Field(default_factory=dict)
     group_chat_id: Optional[int] = None
     group_scoreboard_msg_id: Optional[int] = None

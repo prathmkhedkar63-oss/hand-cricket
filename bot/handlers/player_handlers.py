@@ -471,9 +471,9 @@ async def cmd_help(message: Message):
 async def cmd_toss(message: Message):
     """
     Interactive Coin Toss & Bat/Bowl choice (/toss [@opponent] or reply).
+    In a group with an active Host Team Tournament, links toss result directly to /start_match.
     """
     now = time.time()
-    # Prune stale tosses (> 5 mins) to keep memory minimal
     stale = [k for k, v in _active_tosses.items() if now - v["created_at"] > 300]
     for k in stale:
         _active_tosses.pop(k, None)
@@ -497,6 +497,38 @@ async def cmd_toss(message: Message):
                     opp_id = int(uid)
                     break
 
+    host_tid = None
+    host_id = None
+    caller_team = None
+    opp_team = None
+    team_a_name = "Team A"
+    team_b_name = "Team B"
+
+    if not opp_name and message.chat.type in ["group", "supergroup"]:
+        from bot.services.host_tournament_service import HostTournamentService
+        tournaments = await db.load("tournaments")
+        for tid, t in tournaments.items():
+            if t.get("mode") == "host" and t.get("status") in ["registration", "active"] and t.get("group_chat_id") == message.chat.id:
+                teams_data = await HostTournamentService.get_teams(tid)
+                ta = teams_data.get("Team A", [])
+                tb = teams_data.get("Team B", [])
+                if ta and tb:
+                    caps = teams_data.get("captains", {})
+                    rep_a = caps.get("Team A") or ta[0]
+                    rep_b = caps.get("Team B") or tb[0]
+                    caller_id_override = rep_a["user_id"]
+                    caller_name = rep_a["username"]
+                    opp_id = rep_b["user_id"]
+                    opp_name = rep_b["username"]
+                    host_tid = tid
+                    host_id = t.get("host_id")
+                    caller_team = "Team A"
+                    opp_team = "Team B"
+                    team_a_name = HostTournamentService.get_team_name(teams_data, "Team A")
+                    team_b_name = HostTournamentService.get_team_name(teams_data, "Team B")
+                    caller = type("TossCaller", (), {"id": caller_id_override})()
+                break
+
     toss_id = uuid.uuid4().hex[:6]
     _active_tosses[toss_id] = {
         "toss_id": toss_id,
@@ -506,15 +538,30 @@ async def cmd_toss(message: Message):
         "opp_name": opp_name,
         "winner_id": None,
         "winner_name": None,
+        "tournament_id": host_tid,
+        "host_id": host_id,
+        "caller_team": caller_team,
+        "opp_team": opp_team,
+        "team_a_name": team_a_name,
+        "team_b_name": team_b_name,
+        "chat_id": message.chat.id,
         "created_at": now
     }
 
-    vs_line = f"⚔️ <b>@{caller_name}</b> VS <b>@{opp_name}</b>\n\n" if opp_name else ""
+    caller_tag = format_user_tag(caller.id, caller_name)
+    if host_tid and opp_name:
+        opp_tag = format_user_tag(opp_id, opp_name)
+        vs_line = f"⚔️ <b>{team_a_name}</b> ({caller_tag}) VS <b>{team_b_name}</b> ({opp_tag})\n\n"
+    elif opp_name:
+        vs_line = f"⚔️ <b>@{caller_name}</b> VS <b>@{opp_name}</b>\n\n"
+    else:
+        vs_line = ""
+
     keyboard = get_toss_call_keyboard(toss_id)
     await message.answer(
         f"🪙 <b>COIN TOSS!</b>\n\n"
         f"{vs_line}"
-        f"@{caller_name}, call <b>Heads</b> or <b>Tails</b>:",
+        f"{caller_tag}, call <b>Heads</b> or <b>Tails</b>:",
         reply_markup=keyboard,
         parse_mode="HTML"
     )
@@ -531,7 +578,8 @@ async def on_toss_call(callback: CallbackQuery):
         await callback.answer("This toss has expired.", show_alert=True)
         return
 
-    if callback.from_user.id != toss["caller_id"]:
+    uid = callback.from_user.id
+    if uid != toss["caller_id"] and uid != toss.get("host_id"):
         await callback.answer(f"Only @{toss['caller_name']} can call Heads or Tails!", show_alert=True)
         return
 
@@ -541,12 +589,15 @@ async def on_toss_call(callback: CallbackQuery):
     if caller_won:
         toss["winner_id"] = toss["caller_id"]
         toss["winner_name"] = toss["caller_name"]
+        toss["winner_team"] = toss.get("caller_team")
     elif toss["opp_name"]:
         toss["winner_id"] = toss["opp_id"]
         toss["winner_name"] = toss["opp_name"]
+        toss["winner_team"] = toss.get("opp_team")
     else:
         toss["winner_id"] = toss["caller_id"]
         toss["winner_name"] = toss["caller_name"]
+        toss["winner_team"] = toss.get("caller_team")
 
     await callback.answer(f"It's {outcome.upper()}!")
 
@@ -562,11 +613,12 @@ async def on_toss_call(callback: CallbackQuery):
         return
 
     keyboard = get_toss_choice_keyboard(toss_id)
+    winner_tag = format_user_tag(toss["winner_id"], toss["winner_name"]) if toss["winner_id"] else f"<b>{toss['winner_name']}</b>"
     await callback.message.edit_text(
         f"🪙 <b>COIN TOSS RESULT!</b>\n\n"
-        f"@{toss['caller_name']} called <b>{call.upper()}</b>.\n"
+        f"{toss['caller_name']} called <b>{call.upper()}</b>.\n"
         f"Coin landed on: <b>{outcome.upper()}</b>!\n\n"
-        f"🎉 <b>@{toss['winner_name']}</b> won the toss!\n"
+        f"🎉 {winner_tag} won the toss!\n"
         f"Choose to <b>Bat First</b> or <b>Bowl First</b>:",
         reply_markup=keyboard,
         parse_mode="HTML"
@@ -586,7 +638,11 @@ async def on_toss_pick(callback: CallbackQuery):
 
     uid = callback.from_user.id
     uname = (callback.from_user.username or "").lower()
-    is_winner = (toss["winner_id"] and uid == toss["winner_id"]) or (not toss["winner_id"] and uname == toss["winner_name"].lower())
+    is_winner = (
+        (toss["winner_id"] and uid == toss["winner_id"])
+        or (not toss["winner_id"] and uname == toss["winner_name"].lower())
+        or (toss.get("host_id") and uid == toss.get("host_id"))
+    )
     if not is_winner:
         await callback.answer(f"Only @{toss['winner_name']} can choose Bat or Bowl!", show_alert=True)
         return
@@ -595,7 +651,35 @@ async def on_toss_pick(callback: CallbackQuery):
     action_str = "BAT FIRST 🏏" if choice == "bat" else "BOWL FIRST 🎯"
     await callback.answer(f"Elected to {choice} first!")
 
-    if toss["opp_name"]:
+    if toss.get("tournament_id"):
+        from bot.services.host_tournament_service import HostTournamentService
+        from bot.handlers.host_handlers import upsert_host_roster_message
+        winner_team = toss.get("winner_team") or "Team A"
+        loser_team = "Team B" if winner_team == "Team A" else "Team A"
+        batting_first = winner_team if choice == "bat" else loser_team
+        bowling_first = loser_team if choice == "bat" else winner_team
+        team_names = {"Team A": toss.get("team_a_name", "Team A"), "Team B": toss.get("team_b_name", "Team B")}
+        toss_data = {
+            "winner_team": winner_team,
+            "winner_team_name": team_names[winner_team],
+            "choice": choice,
+            "batting_first": batting_first,
+            "batting_first_name": team_names[batting_first],
+            "bowling_first": bowling_first,
+            "bowling_first_name": team_names[bowling_first],
+        }
+        tid = toss["tournament_id"]
+        await HostTournamentService.set_toss_result(tid, toss_data)
+        t = await db.get("tournaments", tid)
+        if t and isinstance(t.get("roster_message_id"), int):
+            teams_data = await HostTournamentService.get_teams(tid)
+            await upsert_host_roster_message(t, teams_data, getattr(callback, "bot", None), toss["chat_id"])
+        extra = (
+            f"\n\n🏏 Batting 1st: <b>{team_names[batting_first]}</b>\n"
+            f"🎯 Bowling 1st: <b>{team_names[bowling_first]}</b>\n"
+            f"<i>Host can now run /start_match — batting order is locked!</i>"
+        )
+    elif toss["opp_name"]:
         other_name = toss["opp_name"] if toss["winner_name"] == toss["caller_name"] else toss["caller_name"]
         bat_first = toss["winner_name"] if choice == "bat" else other_name
         bowl_first = other_name if choice == "bat" else toss["winner_name"]
@@ -603,9 +687,10 @@ async def on_toss_pick(callback: CallbackQuery):
     else:
         extra = ""
 
+    winner_tag = format_user_tag(toss["winner_id"], toss["winner_name"]) if toss["winner_id"] else f"<b>{toss['winner_name']}</b>"
     await callback.message.edit_text(
         f"🪙 <b>TOSS DECISION!</b>\n\n"
-        f"🏆 <b>@{toss['winner_name']}</b> won the toss and elected to <b>{action_str}</b>!{extra}",
+        f"🏆 {winner_tag} won the toss and elected to <b>{action_str}</b>!{extra}",
         parse_mode="HTML"
     )
 
@@ -836,6 +921,30 @@ async def cmd_stats(message: Message):
     text = await _build_stats_text(target_id)
     await message.answer(text, reply_markup=get_profile_keyboard(), parse_mode="HTML")
 
+@router.message(Command("card"))
+async def cmd_card(message: Message, bot: Bot):
+    """Generates and sends an IPL/FIFA-style Career Trading Card JPEG."""
+    from game_engine.scoreboard_image import ScoreboardImageGenerator
+    from bot.services.media_service import MediaService
+
+    target_id = await _resolve_stats_target_user_id(message)
+    user = await db.get("users", str(target_id))
+    if not user:
+        await message.answer("ℹ️ Player is not registered yet (ask them to type /start).")
+        return
+    stats = StatsService._ensure_stats_fields(dict(await db.get("statistics", str(target_id), {})))
+    display_name = (user.get("username") or user.get("display_name") or f"Player {target_id}").lstrip("@")
+    av = await MediaService.get_user_avatar_bytes(bot, target_id)
+    card_bytes = await asyncio.to_thread(
+        ScoreboardImageGenerator.render_player_card,
+        target_id,
+        display_name,
+        stats,
+        av,
+    )
+    caption = f"🃏 <b>CAREER CARD • {format_user_tag(target_id, display_name)}</b>"
+    await MediaService.send_generated_image(bot, message.chat.id, card_bytes, f"card_{target_id}.jpg", caption, reply_markup=get_profile_keyboard())
+
 @router.message(Command("history"))
 async def cmd_history(message: Message):
     text = await _build_history_text(message.from_user.id)
@@ -907,6 +1016,33 @@ async def on_leaderboard_category(callback: CallbackQuery):
             text += line_fn(item, idx)
 
     await _show_or_edit(callback, text, reply_markup=get_leaderboard_keyboard())
+    await callback.answer()
+
+@router.callback_query(F.data.startswith("lb_img:"))
+async def on_leaderboard_image(callback: CallbackQuery, bot: Bot):
+    from game_engine.scoreboard_image import ScoreboardImageGenerator
+    from bot.services.media_service import MediaService
+
+    cat = callback.data.split(":")[1]
+    await StatsService.refresh_leaderboards()
+    lb = await db.load("leaderboard")
+
+    cat_map = {
+        "wins": ("TOP WINS", lb.get("global_wins", []), lambda p: f"{p['matches_won']} Wins"),
+        "runs": ("TOP RUNS", lb.get("highest_runs", []), lambda p: f"{p['total_runs']} Runs"),
+        "wickets": ("MOST WICKETS", lb.get("most_wickets", []), lambda p: f"{p.get('wickets_taken', 0)} Wkts"),
+        "sixes": ("MOST SIXES", lb.get("most_sixes", []), lambda p: f"{p.get('sixes', 0)} Sixes"),
+        "motm": ("MOST MOTMs", lb.get("motm", []), lambda p: f"{p.get('motm_awards', 0)} MOTMs"),
+    }
+    title, items, val_fn = cat_map.get(cat, cat_map["wins"])
+    podium_bytes = await asyncio.to_thread(ScoreboardImageGenerator.render_leaderboard_podium, title, items, val_fn)
+    await MediaService.send_generated_image(
+        bot,
+        callback.message.chat.id,
+        podium_bytes,
+        f"podium_{cat}.jpg",
+        f"🏆 <b>JPL CRICKET • {title} PODIUM</b>",
+    )
     await callback.answer()
 
 @router.callback_query(F.data.startswith("hub:"))

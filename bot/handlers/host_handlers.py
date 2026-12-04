@@ -1,3 +1,5 @@
+import asyncio
+import html
 import time
 import uuid
 import re
@@ -96,6 +98,8 @@ def format_teams_roster_card(target_t: dict, teams_data: dict) -> str:
     team_a = teams_data.get("Team A", [])
     team_b = teams_data.get("Team B", [])
     captains = teams_data.get("captains", {})
+    team_a_name = html.escape(HostTournamentService.get_team_name(teams_data, "Team A"))
+    team_b_name = html.escape(HostTournamentService.get_team_name(teams_data, "Team B"))
 
     cap_a_rec = captains.get("Team A", {})
     cap_b_rec = captains.get("Team B", {})
@@ -110,8 +114,8 @@ def format_teams_roster_card(target_t: dict, teams_data: dict) -> str:
         b_lines.append(f"{idx}. {format_user_tag(p.get('user_id', 0), p.get('username', 'Player'))}")
         idx += 1
 
-    team_a_lines = "\n".join(a_lines) if a_lines else "None"
-    team_b_lines = "\n".join(b_lines) if b_lines else "None"
+    team_a_lines = "\n".join(a_lines) if a_lines else "None yet"
+    team_b_lines = "\n".join(b_lines) if b_lines else "None yet"
     overs = target_t.get("max_balls", 36) // 6
     host_id = target_t.get("host_id")
     host_raw = target_t.get("host_username") or "Unassigned"
@@ -119,29 +123,44 @@ def format_teams_roster_card(target_t: dict, teams_data: dict) -> str:
     cap_a_str = f"👑 Captain: {format_user_tag(cap_a_rec.get('user_id', 0), cap_a_rec.get('username', ''))}\n" if cap_a_rec.get("username") else ""
     cap_b_str = f"👑 Captain: {format_user_tag(cap_b_rec.get('user_id', 0), cap_b_rec.get('username', ''))}\n" if cap_b_rec.get("username") else ""
 
+    toss = teams_data.get("toss")
+    toss_line = ""
+    if isinstance(toss, dict) and toss.get("batting_first"):
+        win_t = html.escape(str(toss.get("winner_team_name") or toss.get("winner_team") or ""))
+        bat_t = html.escape(str(toss.get("batting_first_name") or toss.get("batting_first") or ""))
+        choice = str(toss.get("choice") or "bat").upper()
+        toss_line = f"🪙 Toss: <b>{win_t}</b> won &amp; chose <b>{choice}</b> (🏏 {bat_t} bats 1st)\n"
+
     return (
-        f"📊 <b>JPL CRICKET BOT • {target_t['name']}</b>\n"
+        f"📊 <b>JPL CRICKET BOT • {html.escape(target_t['name'])}</b>\n"
         f"⚙️ Overs: <b>{overs} Overs</b> ({target_t.get('max_balls', 36)} balls) | Wickets: 1\n"
-        f"🛡️ Host: {host_str}\n\n"
-        f"🔴 <b>TEAM A ({len(team_a)}/11):</b>\n"
+        f"🛡️ Host: {host_str}\n"
+        f"{toss_line}\n"
+        f"🔴 <b>{team_a_name.upper()} ({len(team_a)}/11):</b>\n"
         f"{cap_a_str}"
         f"{team_a_lines}\n\n"
-        f"🔵 <b>TEAM B ({len(team_b)}/11):</b>\n"
+        f"🔵 <b>{team_b_name.upper()} ({len(team_b)}/11):</b>\n"
         f"{cap_b_str}"
         f"{team_b_lines}\n\n"
-        f"<i>Use /start_match to begin or /swap to substitute!</i>"
+        f"<i>Use /start_match to begin, /toss for coin toss, or /swap to substitute!</i>"
     )
 
 
-async def _upsert_host_roster_message(target_t: dict, teams_data: dict, message: Message):
-    """Updates the same single host roster message in-place when players are added/removed/swapped."""
+async def upsert_host_roster_message(
+    target_t: dict,
+    teams_data: dict,
+    bot: Bot,
+    chat_id: int,
+    fallback_sender=None,
+):
+    """Updates the same single host roster message in-place (like Solo live roster)."""
     roster_card = format_teams_roster_card(target_t, teams_data)
     tid = target_t["tournament_id"]
     msg_id = target_t.get("roster_message_id")
-    if isinstance(msg_id, int):
+    if isinstance(msg_id, int) and bot is not None:
         try:
-            await message.bot.edit_message_text(
-                chat_id=message.chat.id,
+            await bot.edit_message_text(
+                chat_id=chat_id,
                 message_id=msg_id,
                 text=roster_card,
                 parse_mode="HTML"
@@ -150,12 +169,29 @@ async def _upsert_host_roster_message(target_t: dict, teams_data: dict, message:
         except Exception as e:
             if "message is not modified" in str(e).lower():
                 return
-    sent = await message.answer(roster_card, parse_mode="HTML")
+
+    sent = None
+    if fallback_sender is not None:
+        sent = await fallback_sender(roster_card, parse_mode="HTML")
+    elif bot is not None:
+        sent = await bot.send_message(chat_id=chat_id, text=roster_card, parse_mode="HTML")
+
     if sent and isinstance(getattr(sent, "message_id", None), int):
+        target_t["roster_message_id"] = sent.message_id
         tournaments = await db.load("tournaments")
         if tid in tournaments:
             tournaments[tid]["roster_message_id"] = sent.message_id
             await db.save("tournaments", tournaments)
+
+
+async def _upsert_host_roster_message(target_t: dict, teams_data: dict, message: Message):
+    await upsert_host_roster_message(
+        target_t,
+        teams_data,
+        getattr(message, "bot", None),
+        message.chat.id,
+        fallback_sender=message.answer,
+    )
 
 # --- CLAIM HOST CALLBACK ---
 @router.callback_query(F.data.startswith("claim_host:"))
@@ -186,23 +222,32 @@ async def on_claim_host(callback: CallbackQuery):
 
     announcement = (
         f"🛡️ <b>HOST CLAIMED!</b>\n\n"
-        f"<b>@{username}</b> is now the official Host of <b>{t['name']}</b>!\n\n"
+        f"<b>{format_user_tag(user.id, username)}</b> is now the official Host of <b>{html.escape(t['name'])}</b>!\n\n"
         f"📋 <b>HOST COMMANDS:</b>\n"
         f"• /add_a - Add players to Team A (max 11)\n"
         f"• /add_b - Add players to Team B (max 11)\n"
-        f"• /remove_a - Remove players from Team A\n"
-        f"• /remove_b - Remove players from Team B\n"
+        f"• /teamname_a &amp; /teamname_b - Custom team names\n"
+        f"• /remove_a &amp; /remove_b - Remove players\n"
         f"• /swap - Substitute a player by roster number\n"
-        f"• /cap_a - Set Team A Captain\n"
-        f"• /cap_b - Set Team B Captain\n"
+        f"• /cap_a &amp; /cap_b - Set Team Captains\n"
         f"• /overs - Set overs per innings\n"
-        f"• /teams - View team rosters & captains\n"
-        f"• /start_match - Launch the match"
+        f"• /toss - Official Coin Toss (links to match!)\n"
+        f"• /teams - View live teams roster\n"
+        f"• /start_match - Launch match (shows all members)"
     )
     try:
         await callback.message.edit_text(announcement, parse_mode="HTML")
     except Exception:
         await callback.message.answer(announcement, parse_mode="HTML")
+
+    teams_data = await HostTournamentService.get_teams(tid)
+    await upsert_host_roster_message(
+        t,
+        teams_data,
+        getattr(callback, "bot", None),
+        callback.message.chat.id,
+        fallback_sender=callback.message.answer,
+    )
 
     await callback.answer("You are now the Host!", show_alert=False)
 
@@ -237,14 +282,42 @@ async def _handle_team_modify(message: Message, team_name: str, action: str):
     await _upsert_host_roster_message(t, teams_data, message)
 
     icon = "🔴" if team_name == "Team A" else "🔵"
+    t_label = html.escape(HostTournamentService.get_team_name(teams_data, team_name))
     verb = "joined" if action == "add" else "removed from"
     parts = []
     if succeeded:
-        parts.append(f"{icon} {', '.join(succeeded)} {verb} <b>{team_name.upper()}</b>!")
+        parts.append(f"{icon} {', '.join(succeeded)} {verb} <b>{t_label.upper()}</b>!")
     if notes:
         parts.append(f"⚠️ {' | '.join(notes)}")
     if parts:
         await message.answer("\n".join(parts), parse_mode="HTML")
+
+async def _handle_team_rename(message: Message, team_key: str):
+    t = await get_active_host_tournament(message)
+    if not t:
+        await message.answer("⚠️ No active host tournament found where you are the host.")
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        suffix = "a" if team_key == "Team A" else "b"
+        await message.answer(f"Usage: <code>/teamname_{suffix} Team Name</code>", parse_mode="HTML")
+        return
+    tid = t["tournament_id"]
+    ok, msg = await HostTournamentService.set_team_name(tid, team_key, parts[1])
+    if not ok:
+        await message.answer(f"⚠️ {msg}")
+        return
+    teams_data = await HostTournamentService.get_teams(tid)
+    await _upsert_host_roster_message(t, teams_data, message)
+    await message.answer(f"✏️ {msg}", parse_mode="HTML")
+
+@router.message(Command("teamname_a"))
+async def cmd_teamname_a(message: Message):
+    await _handle_team_rename(message, "Team A")
+
+@router.message(Command("teamname_b"))
+async def cmd_teamname_b(message: Message):
+    await _handle_team_rename(message, "Team B")
 
 @router.message(Command("add_a"))
 async def cmd_add_team_a(message: Message):
@@ -382,6 +455,24 @@ async def cmd_view_teams(message: Message):
 
     teams_data = await HostTournamentService.get_teams(target_t["tournament_id"])
     text = format_teams_roster_card(target_t, teams_data)
+    try:
+        from game_engine.scoreboard_image import ScoreboardImageGenerator
+        from bot.services.media_service import MediaService
+        squad_bytes = await asyncio.to_thread(
+            ScoreboardImageGenerator.render_squads_card,
+            target_t["name"],
+            HostTournamentService.get_team_name(teams_data, "Team A"),
+            HostTournamentService.get_team_name(teams_data, "Team B"),
+            teams_data.get("Team A", []),
+            teams_data.get("Team B", []),
+            teams_data.get("captains", {}),
+            target_t.get("max_balls", 36) // 6,
+            teams_data.get("toss"),
+        )
+        await MediaService.send_generated_image(message.bot, message.chat.id, squad_bytes, "squads.jpg", text)
+        return
+    except Exception:
+        pass
     await message.answer(text, parse_mode="HTML")
 
 @router.message(Command("start_match"))
@@ -395,15 +486,15 @@ async def cmd_host_start_match(message: Message, bot: Bot):
     teams_data = await HostTournamentService.get_teams(tid)
     team_a = teams_data.get("Team A", [])
     team_b = teams_data.get("Team B", [])
+    team_a_name = HostTournamentService.get_team_name(teams_data, "Team A")
+    team_b_name = HostTournamentService.get_team_name(teams_data, "Team B")
 
     if not team_a or not team_b:
         await message.answer("⚠️ Both Team A and Team B must have at least 1 player registered! Use /add_a and /add_b first.")
         return
 
     # Check if host passed specific players (e.g. /start_match @batsman @bowler)
-    args = message.text.split()
-    mentions = re.findall(r"@([a-zA-Z0-9_]{3,32})", message.text)
-
+    mentions = re.findall(r"@([a-zA-Z0-9_]{3,32})", message.text or "")
     p1 = None
     p2 = None
 
@@ -414,14 +505,24 @@ async def cmd_host_start_match(message: Message, bot: Bot):
                 p1 = {"user_id": int(uid), "username": u.get("username")}
             elif u.get("username", "").lower() == mentions[1].lower():
                 p2 = {"user_id": int(uid), "username": u.get("username")}
-    
-    # Default: Use captains or first player of each team
-    if not p1:
-        cap_a = teams_data.get("captains", {}).get("Team A")
-        p1 = cap_a if cap_a else team_a[0]
-    if not p2:
-        cap_b = teams_data.get("captains", {}).get("Team B")
-        p2 = cap_b if cap_b else team_b[0]
+
+    cap_a = teams_data.get("captains", {}).get("Team A")
+    cap_b = teams_data.get("captains", {}).get("Team B")
+    toss = teams_data.get("toss") or {}
+    team_b_bats_first = (not p1 and not p2 and toss.get("batting_first") == "Team B")
+
+    if team_b_bats_first:
+        p1 = cap_b if cap_b else team_b[0]
+        p2 = cap_a if cap_a else team_a[0]
+        bat_team_name, bowl_team_name = team_b_name, team_a_name
+        bat_members, bowl_members = team_b, team_a
+    else:
+        if not p1:
+            p1 = cap_a if cap_a else team_a[0]
+        if not p2:
+            p2 = cap_b if cap_b else team_b[0]
+        bat_team_name, bowl_team_name = team_a_name, team_b_name
+        bat_members, bowl_members = team_a, team_b
 
     match_id = f"hm_{tid}_{uuid.uuid4().hex[:6]}"
     max_balls = t.get("max_balls", 36)
@@ -435,19 +536,102 @@ async def cmd_host_start_match(message: Message, bot: Bot):
         group_chat_id=message.chat.id,
         bot=bot,
         tournament_id=tid,
-        round_name="Team Match",
+        round_name=f"{bat_team_name} vs {bowl_team_name}",
         max_balls=max_balls,
-        wickets=1
+        wickets=1,
+        team1_name=bat_team_name,
+        team2_name=bowl_team_name,
+        team1_members=bat_members,
+        team2_members=bowl_members,
     )
 
+    bat_roster_tags = ", ".join(format_user_tag(p["user_id"], p["username"]) for p in bat_members)
+    bowl_roster_tags = ", ".join(format_user_tag(p["user_id"], p["username"]) for p in bowl_members)
+    toss_note = (
+        f"🪙 Toss: <b>{html.escape(str(toss.get('winner_team_name') or toss.get('winner_team')))}</b> "
+        f"chose to <b>{str(toss.get('choice', 'bat')).upper()}</b>\n"
+        if toss.get("batting_first")
+        else ""
+    )
+    quick_kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🎯 Appoint Bowler", callback_data=f"appoint_menu:{match_id}:bowler"),
+        InlineKeyboardButton(text="🏏 Appoint Batsman", callback_data=f"appoint_menu:{match_id}:batsman"),
+    ]])
+
     await message.answer(
-        f"🚀 <b>MATCH LAUNCHED!</b>\n\n"
-        f"🔴 Team A: <b>@{p1['username']}</b> (Batting 1st)\n"
-        f"🔵 Team B: <b>@{p2['username']}</b> (Bowling 1st)\n"
-        f"⚙️ Overs: <b>{max_balls // 6} Overs</b>\n\n"
-        f"<i>Bowler @{p2['username']} will receive a private prompt in the bot's direct chat!</i>",
+        f"🚀 <b>TEAM MATCH LAUNCHED!</b>\n\n"
+        f"{toss_note}"
+        f"🔴 <b>{html.escape(bat_team_name)}</b> ({len(bat_members)}): {bat_roster_tags}\n"
+        f"   🏏 Batting 1st: {format_user_tag(p1['user_id'], p1['username'])}\n\n"
+        f"🔵 <b>{html.escape(bowl_team_name)}</b> ({len(bowl_members)}): {bowl_roster_tags}\n"
+        f"   🎯 Bowling 1st: {format_user_tag(p2['user_id'], p2['username'])}\n\n"
+        f"⚙️ Overs: <b>{max_balls // 6} Overs</b>\n"
+        f"<i>Use buttons below anytime to switch batsman/bowler with 1 tap!</i>",
+        reply_markup=quick_kb,
         parse_mode="HTML"
     )
+
+async def _can_appoint_in_match(user_id: int, username: str, target_match) -> bool:
+    if await is_admin_user(user_id, username):
+        return True
+    if target_match.tournament_id:
+        t = await db.get("tournaments", target_match.tournament_id, {})
+        if t.get("host_id") == user_id:
+            return True
+        teams_data = await HostTournamentService.get_teams(target_match.tournament_id)
+        for cap in teams_data.get("captains", {}).values():
+            if cap and cap.get("user_id") == user_id:
+                return True
+    return False
+
+async def _build_appoint_picker_keyboard(match, role: str) -> Optional[InlineKeyboardMarkup]:
+    pool: List[dict] = []
+    if role == "bowler":
+        pool = list(match.team2_members if match.current_innings == 1 else match.team1_members)
+    else:
+        pool = list(match.team1_members if match.current_innings == 1 else match.team2_members)
+
+    if not pool and match.tournament_id:
+        teams_data = await HostTournamentService.get_teams(match.tournament_id)
+        pool = list(teams_data.get("Team A", [])) + list(teams_data.get("Team B", []))
+
+    if not pool:
+        return None
+
+    icon = "🎯" if role == "bowler" else "🏏"
+    rows = []
+    row = []
+    for p in pool[:12]:
+        uname = str(p.get("username") or f"Player {p.get('user_id')}").lstrip("@")[:18]
+        row.append(InlineKeyboardButton(
+            text=f"{icon} {uname}",
+            callback_data=f"appoint_pick:{match.match_id}:{role}:{p['user_id']}"
+        ))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+async def _apply_appointment(match, new_uid: int, new_uname: str, role: str, bot: Bot):
+    match.player_warnings[str(new_uid)] = 0
+    if role == "bowler":
+        match.current_bowler_id = new_uid
+        match.current_bowler_username = new_uname
+        match.pending_bowler_number = None
+        match.pending_bowler_ball_id = None
+    else:
+        match.current_batsman_id = new_uid
+        match.current_batsman_username = new_uname
+
+    match.status = MatchStatus.IN_PROGRESS
+    await GameService.save_match(match)
+
+    if role == "bowler":
+        await GameService.prompt_bowler(match, bot)
+    else:
+        await GameService.prompt_batsman_in_group(match, bot)
 
 @router.message(Command("appoint_bowler"))
 async def cmd_appoint_bowler(message: Message, bot: Bot):
@@ -464,7 +648,6 @@ async def cmd_appoint_batsman(message: Message, bot: Bot):
     await _appoint_match_player(message, bot, role="batsman")
 
 async def _appoint_match_player(message: Message, bot: Bot, role: str):
-    # Find active or paused match in this group
     target_match = None
     for m in GameService.active_matches.values():
         if m.group_chat_id == message.chat.id:
@@ -477,54 +660,93 @@ async def _appoint_match_player(message: Message, bot: Bot, role: str):
 
     user_id = message.from_user.id
     username = message.from_user.username or ""
-    is_authorized = await is_admin_user(user_id, username)
-
-    if not is_authorized and target_match.tournament_id:
-        t = await db.get("tournaments", target_match.tournament_id, {})
-        if t.get("host_id") == user_id:
-            is_authorized = True
-        else:
-            teams_data = await HostTournamentService.get_teams(target_match.tournament_id)
-            captains = teams_data.get("captains", {})
-            for cap in captains.values():
-                if cap and cap.get("user_id") == user_id:
-                    is_authorized = True
-                    break
-
-    if not is_authorized:
+    if not await _can_appoint_in_match(user_id, username, target_match):
         await message.answer("🚫 Only the Tournament Host, a Team Captain, or a Bot Admin can appoint a new player!")
         return
 
     players = await resolve_player(message, message.text)
     if not players:
+        picker_kb = await _build_appoint_picker_keyboard(target_match, role)
+        if picker_kb:
+            await message.answer(
+                f"👇 <b>Tap a player to appoint as {role.upper()}:</b>",
+                reply_markup=picker_kb,
+                parse_mode="HTML"
+            )
+            return
         await message.answer(f"Usage: <code>/appoint_{role} @username</code> (or reply to user's message)", parse_mode="HTML")
         return
 
     new_uid, new_uname = players[0]
-    target_match.player_warnings[str(new_uid)] = 0
-
-    if role == "bowler":
-        target_match.current_bowler_id = new_uid
-        target_match.current_bowler_username = new_uname
-        target_match.pending_bowler_number = None
-        target_match.pending_bowler_ball_id = None
-    else:
-        target_match.current_batsman_id = new_uid
-        target_match.current_batsman_username = new_uname
-
-    target_match.status = MatchStatus.IN_PROGRESS
-    await GameService.save_match(target_match)
-
+    await _apply_appointment(target_match, new_uid, new_uname, role, bot)
     await message.answer(
         f"✅ <b>NEW {role.upper()} APPOINTED!</b>\n\n"
-        f"👤 @{new_uname} is now the active {role}.\n"
+        f"👤 {format_user_tag(new_uid, new_uname)} is now the active {role}.\n"
         f"▶️ Match resumed!",
         parse_mode="HTML"
     )
-    if role == "bowler":
-        await GameService.prompt_bowler(target_match, bot)
+
+@router.callback_query(F.data.startswith("appoint_menu:"))
+async def on_appoint_menu(callback: CallbackQuery):
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        await callback.answer("Invalid request.", show_alert=True)
+        return
+    match_id, role = parts[1], parts[2]
+    match = await GameService.get_match(match_id)
+    if not match:
+        await callback.answer("Match already ended.", show_alert=True)
+        return
+    if not await _can_appoint_in_match(callback.from_user.id, callback.from_user.username or "", match):
+        await callback.answer("🚫 Only Host, Captains, or Bot Admins can appoint!", show_alert=True)
+        return
+    picker_kb = await _build_appoint_picker_keyboard(match, role)
+    if not picker_kb:
+        await callback.answer("No team roster found for picker; use /appoint_" + role, show_alert=True)
+        return
+    await callback.message.answer(
+        f"👇 <b>Tap a player to appoint as {role.upper()}:</b>",
+        reply_markup=picker_kb,
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+@router.callback_query(F.data.startswith("appoint_pick:"))
+async def on_appoint_pick(callback: CallbackQuery, bot: Bot):
+    parts = callback.data.split(":")
+    if len(parts) != 4 or not parts[3].isdigit():
+        await callback.answer("Invalid selection.", show_alert=True)
+        return
+    match_id, role, new_uid = parts[1], parts[2], int(parts[3])
+    match = await GameService.get_match(match_id)
+    if not match:
+        await callback.answer("Match already ended.", show_alert=True)
+        return
+    if not await _can_appoint_in_match(callback.from_user.id, callback.from_user.username or "", match):
+        await callback.answer("🚫 Only Host, Captains, or Bot Admins can appoint!", show_alert=True)
+        return
+
+    new_uname = f"Player {new_uid}"
+    for p in match.team1_members + match.team2_members:
+        if int(p.get("user_id", 0)) == new_uid:
+            new_uname = p.get("username") or new_uname
+            break
     else:
-        await GameService.prompt_batsman_in_group(target_match, bot)
+        u = await db.get("users", str(new_uid))
+        if u:
+            new_uname = u.get("username") or new_uname
+
+    await _apply_appointment(match, new_uid, new_uname, role, bot)
+    await callback.answer(f"Appointed {new_uname} as {role}!")
+    try:
+        await callback.message.edit_text(
+            f"✅ <b>NEW {role.upper()} APPOINTED!</b>\n\n"
+            f"👤 {format_user_tag(new_uid, new_uname)} is now the active {role}.\n"
+            f"▶️ Match resumed!",
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
 
 # --- Standard host dashboard / admin management ---
 

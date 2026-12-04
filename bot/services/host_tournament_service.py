@@ -166,6 +166,31 @@ class HostTournamentService:
         return True, f"Set @{clean_user} as Captain of {team_name}!"
 
     @staticmethod
+    async def set_team_name(tournament_id: str, team_key: str, custom_name: str) -> Tuple[bool, str]:
+        if team_key not in ["Team A", "Team B"]:
+            return False, "Team must be 'Team A' or 'Team B'."
+        clean = " ".join(custom_name.strip().split())
+        if len(clean) < 2 or len(clean) > 24:
+            return False, "Team name must be between 2 and 24 characters."
+        teams_data = await db.load("teams")
+        t_teams = teams_data.setdefault(tournament_id, {"Team A": [], "Team B": [], "captains": {}})
+        team_names = t_teams.setdefault("team_names", {"Team A": "Team A", "Team B": "Team B"})
+        team_names[team_key] = clean
+        await db.save("teams", teams_data)
+        return True, f"Renamed {team_key} to <b>{clean}</b>!"
+
+    @staticmethod
+    async def set_toss_result(tournament_id: str, toss_data: Dict[str, Any]) -> None:
+        teams_data = await db.load("teams")
+        t_teams = teams_data.setdefault(tournament_id, {"Team A": [], "Team B": [], "captains": {}})
+        t_teams["toss"] = toss_data
+        await db.save("teams", teams_data)
+
+    @staticmethod
+    def get_team_name(teams_data: Dict[str, Any], team_key: str) -> str:
+        return (teams_data.get("team_names") or {}).get(team_key) or team_key
+
+    @staticmethod
     async def get_teams(tournament_id: str) -> Dict[str, Any]:
         teams_data = await db.load("teams")
-        return teams_data.get(tournament_id, {"Team A": [], "Team B": [], "captains": {}})
+        return teams_data.get(tournament_id, {"Team A": [], "Team B": [], "captains": {}, "team_names": {"Team A": "Team A", "Team B": "Team B"}})

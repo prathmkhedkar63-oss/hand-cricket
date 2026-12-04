@@ -94,6 +94,9 @@ def get_leaderboard_keyboard() -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton(text="🔥 Win %", callback_data="lb:winpct"),
             InlineKeyboardButton(text="⚡ Streak", callback_data="lb:streak"),
+            InlineKeyboardButton(text="🖼️ Visual Podium", callback_data="lb_img:wins")
+        ],
+        [
             InlineKeyboardButton(text="⬅️ Main Menu", callback_data="hub:main")
         ]
     ])

@@ -331,3 +331,148 @@ async def test_single_message_live_roster_clickable_profiles_and_join_notice():
     task = SoloTournamentService._running_countdowns.pop(t_id, None)
     if task and not task.done():
         task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_team_match_live_roster_names_toss_and_one_tap_appoint():
+    import random
+    import uuid
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from bot.handlers.host_handlers import (
+        on_claim_host, cmd_teamname_a, cmd_teamname_b,
+        cmd_add_team_a, cmd_add_team_b, cmd_host_start_match,
+        cmd_appoint_bowler, on_appoint_pick,
+    )
+    from bot.handlers.player_handlers import cmd_toss, on_toss_call, on_toss_pick, _active_tosses
+    from bot.services.game_service import GameService
+    from bot.services.stats_service import StatsService
+    from game_engine.scoreboard import ScoreboardFormatter
+
+    chat_id = -100000000 - random.randint(100000, 999999)
+    host_id = 9001
+    p_a1, p_a2 = 9101, 9102
+    p_b1, p_b2 = 9201, 9202
+    for uid, uname in [(p_a1, "AlphaOne"), (p_a2, "AlphaTwo"), (p_b1, "BetaOne"), (p_b2, "BetaTwo")]:
+        await StatsService.get_or_create_user(uid, uname, uname)
+
+    t_id = f"t_tm_{uuid.uuid4().hex[:6]}"
+    await TournamentService.create_tournament(t_id, "Team Cup #1", "Team Battle", "host", chat_id, host_id)
+
+    mock_bot = AsyncMock()
+    mock_bot.send_message.return_value = MagicMock(message_id=5001)
+    mock_bot.edit_message_text.return_value = MagicMock(message_id=5001)
+    mock_bot._me = MagicMock(username="IPL_CS_BOT")
+    live_match = None
+
+    try:
+        # 1. Host claims tournament -> single live roster message posted immediately
+        claim_cb = MagicMock()
+        claim_cb.data = f"claim_host:{t_id}"
+        claim_cb.from_user = MagicMock(id=host_id, username="HostCap", full_name="HostCap", first_name="HostCap", last_name=None)
+        claim_cb.message = MagicMock(chat=MagicMock(id=chat_id))
+        claim_cb.message.edit_text = AsyncMock()
+        claim_cb.message.answer = AsyncMock(return_value=MagicMock(message_id=5001))
+        claim_cb.bot = mock_bot
+        claim_cb.answer = AsyncMock()
+        await on_claim_host(claim_cb)
+
+        t_loaded = await db.get("tournaments", t_id)
+        assert t_loaded.get("roster_message_id") == 5001
+
+        # 2. Custom team names edit same single roster card in-place
+        for cmd_fn, cmd_txt in [(cmd_teamname_a, "/teamname_a Challengers"), (cmd_teamname_b, "/teamname_b Royals")]:
+            m = MagicMock()
+            m.from_user = MagicMock(id=host_id, username="HostCap")
+            m.chat = MagicMock(id=chat_id, type="supergroup")
+            m.text = cmd_txt
+            m.reply_to_message = None
+            m.bot = mock_bot
+            m.answer = AsyncMock()
+            await cmd_fn(m)
+        assert mock_bot.edit_message_text.await_count >= 2
+        assert "CHALLENGERS" in mock_bot.edit_message_text.call_args.kwargs["text"]
+        assert "ROYALS" in mock_bot.edit_message_text.call_args.kwargs["text"]
+
+        # 3. Add members -> edits single live roster + posts specific join message
+        for cmd_fn, cmd_txt in [(cmd_add_team_a, "/add_a @AlphaOne @AlphaTwo"), (cmd_add_team_b, "/add_b @BetaOne @BetaTwo")]:
+            m = MagicMock()
+            m.from_user = MagicMock(id=host_id, username="HostCap")
+            m.chat = MagicMock(id=chat_id, type="supergroup")
+            m.text = cmd_txt
+            m.reply_to_message = None
+            m.bot = mock_bot
+            m.answer = AsyncMock()
+            await cmd_fn(m)
+            assert "joined" in m.answer.call_args[0][0]
+
+        # 4. /toss links to Host Tournament and locks Team B (Royals) batting first
+        toss_msg = MagicMock()
+        toss_msg.from_user = MagicMock(id=host_id, username="HostCap", full_name="HostCap", first_name="HostCap", last_name=None)
+        toss_msg.chat = MagicMock(id=chat_id, type="supergroup")
+        toss_msg.text = "/toss"
+        toss_msg.reply_to_message = None
+        toss_msg.answer = AsyncMock()
+        await cmd_toss(toss_msg)
+        toss_id = list(_active_tosses.keys())[-1]
+
+        call_cb = MagicMock()
+        call_cb.data = f"toss_call:{toss_id}:heads"
+        call_cb.from_user = MagicMock(id=host_id)
+        call_cb.message = MagicMock(edit_text=AsyncMock())
+        call_cb.answer = AsyncMock()
+        with patch("bot.handlers.player_handlers.random.choice", return_value="tails"):
+            await on_toss_call(call_cb)  # Team B (BetaOne) wins toss!
+
+        pick_cb = MagicMock()
+        pick_cb.data = f"toss_pick:{toss_id}:bat"
+        pick_cb.from_user = MagicMock(id=p_b1, username="BetaOne")
+        pick_cb.bot = mock_bot
+        pick_cb.message = MagicMock(edit_text=AsyncMock())
+        pick_cb.answer = AsyncMock()
+        await on_toss_pick(pick_cb)
+
+        # 5. /start_match uses toss result (Royals batting 1st) & displays all team members
+        start_msg = MagicMock()
+        start_msg.from_user = MagicMock(id=host_id, username="HostCap")
+        start_msg.chat = MagicMock(id=chat_id, type="supergroup")
+        start_msg.text = "/start_match"
+        start_msg.reply_to_message = None
+        start_msg.answer = AsyncMock()
+        await cmd_host_start_match(start_msg, mock_bot)
+        launch_txt = start_msg.answer.call_args[0][0]
+        assert "Royals" in launch_txt and "Challengers" in launch_txt
+        assert "AlphaTwo" in launch_txt and "BetaTwo" in launch_txt
+
+        live_match = next(m for m in GameService.active_matches.values() if m.tournament_id == t_id)
+        assert live_match.team1_name == "Royals"
+        assert live_match.team2_name == "Challengers"
+        assert live_match.current_batsman_id == p_b1
+        sb = ScoreboardFormatter.format_live_scoreboard(live_match)
+        assert "Royals" in sb and "Challengers" in sb
+
+        # 6. /appoint_bowler with no args opens 1-tap teammate picker -> tap updates bowler
+        app_msg = MagicMock()
+        app_msg.from_user = MagicMock(id=host_id, username="HostCap")
+        app_msg.chat = MagicMock(id=chat_id)
+        app_msg.text = "/appoint_bowler"
+        app_msg.reply_to_message = None
+        app_msg.answer = AsyncMock()
+        await cmd_appoint_bowler(app_msg, mock_bot)
+        picker_kb = app_msg.answer.call_args.kwargs["reply_markup"]
+        btn_callbacks = [b.callback_data for row in picker_kb.inline_keyboard for b in row]
+        assert f"appoint_pick:{live_match.match_id}:bowler:{p_a2}" in btn_callbacks
+
+        tap_cb = MagicMock()
+        tap_cb.data = f"appoint_pick:{live_match.match_id}:bowler:{p_a2}"
+        tap_cb.from_user = MagicMock(id=host_id, username="HostCap")
+        tap_cb.message = MagicMock(edit_text=AsyncMock())
+        tap_cb.answer = AsyncMock()
+        await on_appoint_pick(tap_cb, mock_bot)
+        assert live_match.current_bowler_id == p_a2
+    finally:
+        if live_match is not None:
+            GameService.cleanup_match_cache(live_match.match_id)
+        for tbl in ("tournaments", "teams"):
+            d = await db.load(tbl)
+            d.pop(t_id, None)
+            await db.save(tbl, d)

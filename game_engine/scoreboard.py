@@ -58,6 +58,8 @@ class ScoreboardFormatter:
 
         p1 = (match.player1_username or f"Player {match.player1_id}").lstrip("@")
         p2 = (match.player2_username or f"Player {match.player2_id}").lstrip("@")
+        t1_label = f"{match.team1_name} ({p1})" if match.team1_name else p1
+        t2_label = f"{match.team2_name} ({p2})" if match.team2_name else p2
 
         first_inn = match.first_innings
         second_inn = match.second_innings
@@ -106,12 +108,12 @@ class ScoreboardFormatter:
 
         text = (
             f"{title}\n\n"
-            f"⚔️ <b>{p1} VS {p2}</b> ({match.round_name})\n"
+            f"⚔️ <b>{t1_label} VS {t2_label}</b> ({match.round_name})\n"
             f"➖➖➖➖➖➖➖➖➖➖\n"
-            f"🥇 <b>FIRST INNINGS</b>\n"
+            f"🥇 <b>{match.team1_name.upper() + ' • ' if match.team1_name else ''}FIRST INNINGS</b>\n"
             f"{f_text}\n"
             f"➖➖➖➖➖➖➖➖➖➖\n"
-            f"🥈 <b>SECOND INNINGS</b>\n"
+            f"🥈 <b>{match.team2_name.upper() + ' • ' if match.team2_name else ''}SECOND INNINGS</b>\n"
             f"{s_text}\n"
             f"➖➖➖➖➖➖➖➖➖➖\n"
             f"🎯 <b>TARGET:</b> {target_str}\n"
@@ -242,12 +244,14 @@ class ScoreboardFormatter:
             motm = (match.player1_username if p1_score >= p2_score else match.player2_username).lstrip("@")
         p1_clean = match.player1_username.lstrip("@")
         p2_clean = match.player2_username.lstrip("@")
+        t1_head = f"{match.team1_name} ({p1_clean})" if match.team1_name else p1_clean
+        t2_head = f"{match.team2_name} ({p2_clean})" if match.team2_name else p2_clean
         winner_clean = (match.winner_username or "Tie").lstrip("@")
         res_clean = (match.result_text or "").replace("@", "")
 
         return (
             f"📋 <b>JPL CRICKET BOT • MATCH SUMMARY</b>\n\n"
-            f"⚔️ <b>{p1_clean}</b> VS <b>{p2_clean}</b>\n"
+            f"⚔️ <b>{t1_head}</b> VS <b>{t2_head}</b>\n"
             f"➖➖➖➖➖➖➖➖➖➖\n"
             f"{_inn_line(match.first_innings, '1st Innings')}\n\n"
             f"{_inn_line(match.second_innings, '2nd Innings')}\n"

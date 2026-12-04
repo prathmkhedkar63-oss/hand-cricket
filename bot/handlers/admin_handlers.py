@@ -248,7 +248,6 @@ async def _build_system_health_report(bot: Optional[Bot] = None) -> str:
     sys_settings = await db.load("settings")
     bot_enabled = bool(sys_settings.get("bot_enabled", True))
     matchmaking = bool(sys_settings.get("matchmaking_enabled", True))
-    fun_enabled = bool(sys_settings.get("fun_autopost_enabled", True))
 
     # 1. Telegram API & Transport
     if bot is not None and callable(getattr(bot, "get_me", None)):
@@ -338,7 +337,7 @@ async def _build_system_health_report(bot: Optional[Bot] = None) -> str:
     if not media_ok:
         issues.append("Some media assets or Pillow renderer unavailable")
 
-    # 6. Auto-Poster & Counts
+    # 6. Background & Counts
     users = await db.load("users")
     tournaments = await db.load("tournaments")
     matches = await db.load("matches")
@@ -349,8 +348,8 @@ async def _build_system_health_report(bot: Optional[Bot] = None) -> str:
         or os.environ.get("SPACE_HOST")
     )
     bg_line = (
-        f"✅ Background: Fun Poster {'On (3h)' if fun_enabled else 'Off'} • "
-        f"Keep-Alive {'On' if keep_alive_set else 'Local'}"
+        f"✅ Background: Keep-Alive {'On' if keep_alive_set else 'Local'} • "
+        f"Avatar Cache: {len(MediaService._avatar_cache)}/{MediaService.MAX_AVATAR_CACHE}"
     )
 
     verdict = (

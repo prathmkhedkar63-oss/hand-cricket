@@ -1,7 +1,11 @@
+import gc
+import io
 import logging
 import random
+import time
+from collections import OrderedDict
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from aiogram import Bot
 from aiogram.types import Message, FSInputFile, BufferedInputFile
 
@@ -18,6 +22,76 @@ class MediaService:
     """
     _file_id_cache: Dict[str, str] = {}
     _video_file_id_cache: Dict[str, str] = {}
+    _avatar_cache: "OrderedDict[int, Tuple[float, bytes]]" = OrderedDict()
+    MAX_AVATAR_CACHE: int = 48
+    AVATAR_TTL_SECONDS: int = 1800  # 30 minutes
+
+    @classmethod
+    def prune_caches(cls, force_gc: bool = False) -> int:
+        """Evicts expired/excess cached avatar thumbnails and optionally runs gc.collect()."""
+        now = time.time()
+        removed = 0
+        expired = [uid for uid, (ts, _) in cls._avatar_cache.items() if now - ts > cls.AVATAR_TTL_SECONDS]
+        for uid in expired:
+            cls._avatar_cache.pop(uid, None)
+            removed += 1
+        while len(cls._avatar_cache) > cls.MAX_AVATAR_CACHE:
+            cls._avatar_cache.popitem(last=False)
+            removed += 1
+        if len(cls._file_id_cache) > 64:
+            cls._file_id_cache.clear()
+        if len(cls._video_file_id_cache) > 64:
+            cls._video_file_id_cache.clear()
+        if force_gc or removed > 0:
+            gc.collect()
+        return removed
+
+    @classmethod
+    async def get_user_avatar_bytes(cls, bot: Optional[Bot], user_id: int) -> Optional[bytes]:
+        """Fetches & caches a tiny 80x80 JPEG avatar thumbnail (<5 KB) in bounded RAM."""
+        if not bot or not user_id or user_id <= 0:
+            return None
+
+        now = time.time()
+        cached = cls._avatar_cache.get(user_id)
+        if cached is not None:
+            ts, raw_bytes = cached
+            if now - ts <= cls.AVATAR_TTL_SECONDS:
+                cls._avatar_cache.move_to_end(user_id)
+                return raw_bytes
+            cls._avatar_cache.pop(user_id, None)
+
+        try:
+            photos = await bot.get_user_profile_photos(user_id=user_id, limit=1)
+            photo_sets = getattr(photos, "photos", None) or []
+            if not photo_sets or not photo_sets[0]:
+                return None
+            # Smallest resolution variant keeps bandwidth and memory tiny
+            smallest = photo_sets[0][0]
+            file_info = await bot.get_file(smallest.file_id)
+            buf = io.BytesIO()
+            await bot.download_file(file_info.file_path, destination=buf)
+            raw = buf.getvalue()
+            buf.close()
+            if not raw:
+                return None
+
+            from PIL import Image
+            with Image.open(io.BytesIO(raw)) as im:
+                rgb = im.convert("RGB").resize((80, 80), Image.Resampling.LANCZOS)
+                out = io.BytesIO()
+                rgb.save(out, format="JPEG", quality=75, optimize=True)
+                thumb = out.getvalue()
+                out.close()
+                rgb.close()
+
+            cls._avatar_cache[user_id] = (now, thumb)
+            cls._avatar_cache.move_to_end(user_id)
+            while len(cls._avatar_cache) > cls.MAX_AVATAR_CACHE:
+                cls._avatar_cache.popitem(last=False)
+            return thumb
+        except Exception:
+            return None
 
     IMAGES: Dict[str, Path] = {
         "welcome": ASSETS_DIR / "welcome.jpg",

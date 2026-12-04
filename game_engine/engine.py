@@ -34,7 +34,11 @@ class GameEngine:
         wickets_per_innings: int = 1,
         mode: str = "host",
         min_number: int = 0,
-        max_number: int = 6
+        max_number: int = 6,
+        team1_name: Optional[str] = None,
+        team2_name: Optional[str] = None,
+        team1_members: Optional[List[Dict[str, Any]]] = None,
+        team2_members: Optional[List[Dict[str, Any]]] = None,
     ) -> MatchState:
         now = time.time()
         first_innings = InningsState(
@@ -74,6 +78,10 @@ class GameEngine:
             max_number=max_number,
             max_balls=max_balls,
             wickets_per_innings=wickets_per_innings,
+            team1_name=team1_name,
+            team2_name=team2_name,
+            team1_members=team1_members or [],
+            team2_members=team2_members or [],
             group_chat_id=group_chat_id,
             created_at=now,
             updated_at=now

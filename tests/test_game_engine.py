@@ -532,3 +532,99 @@ async def test_allrounder_stats_motm_badges_and_reply_lookup():
             tbl_data.pop(str(p1), None)
             tbl_data.pop(str(p2), None)
             await db.save(tbl, tbl_data)
+
+
+@pytest.mark.asyncio
+async def test_broadcast_image_cards_avatar_cache_and_cleanup():
+    import io
+    import random
+    import uuid
+    from pathlib import Path
+    from unittest.mock import AsyncMock, MagicMock
+    from PIL import Image
+    from database.json_manager import db
+    from game_engine.scoreboard_image import ScoreboardImageGenerator
+    from bot.services.media_service import MediaService
+    from bot.services.stats_service import StatsService
+    from bot.handlers.player_handlers import cmd_card, on_leaderboard_image
+
+    # 1. Confirm CricketFunService is removed
+    assert not Path("bot/services/cricket_fun_service.py").exists()
+
+    # 2. Generate sample 40x40 avatar JPEG bytes & verify bounded TTL avatar cache + prune
+    av_img = Image.new("RGB", (40, 40), (235, 168, 28))
+    av_buf = io.BytesIO()
+    av_img.save(av_buf, format="JPEG")
+    av_bytes = av_buf.getvalue()
+    av_buf.close()
+    av_img.close()
+
+    m_vs = GameEngine.create_match(
+        f"m_img2_{uuid.uuid4().hex[:5]}",
+        101, "Alpha", 202, "Bravo",
+        max_balls=12,
+        team1_name="Royals",
+        team2_name="Challengers",
+    )
+    for b in [6, 4, 1, 6, 0, 4, 6]:
+        GameEngine.record_bowler_choice(m_vs, 202, 5)
+        GameEngine.record_batsman_choice(m_vs, 101, b)
+
+    vs_jpg = ScoreboardImageGenerator.render_versus_card(m_vs, {101: av_bytes, 202: None})
+    match_jpg = ScoreboardImageGenerator.render_match_card(m_vs, {101: av_bytes, 202: av_bytes})
+    squads_jpg = ScoreboardImageGenerator.render_squads_card(
+        "Team Cup", "Royals", "Challengers",
+        [{"user_id": 101, "username": "Alpha"}, {"user_id": 102, "username": "A2"}],
+        [{"user_id": 202, "username": "Bravo"}],
+        {"Team A": {"user_id": 101}, "Team B": {"user_id": 202}},
+        overs=6,
+        toss={"winner_team_name": "Royals", "choice": "bat", "batting_first": "Team A"},
+    )
+    champ_jpg = ScoreboardImageGenerator.render_champion_card("Solo Cup", "Alpha", "Won by 18 runs", av_bytes)
+    ms_jpg = ScoreboardImageGenerator.render_milestone_card("Alpha", "HALF-CENTURY!", "54* (12 balls)", av_bytes)
+    podium_jpg = ScoreboardImageGenerator.render_leaderboard_podium(
+        "TOP WINS",
+        [{"user_id": 101, "username": "Alpha", "matches_won": 12}],
+        lambda p: f"{p['matches_won']} Wins",
+    )
+    for jpg in (vs_jpg, match_jpg, squads_jpg, champ_jpg, ms_jpg, podium_jpg):
+        assert jpg.startswith(b"\xff\xd8\xff")
+        assert len(jpg) < 85 * 1024
+
+    # 3. Multi-player Solo Rotation card (>2 players)
+    m_solo = GameEngine.create_solo_rotation_match(
+        f"sr_img_{uuid.uuid4().hex[:4]}",
+        [{"user_id": 1, "username": "P1"}, {"user_id": 2, "username": "P2"}, {"user_id": 3, "username": "P3"}],
+    )
+    solo_jpg = ScoreboardImageGenerator.render_match_card(m_solo)
+    assert solo_jpg.startswith(b"\xff\xd8\xff")
+
+    # 4. /card command & lb_img: podium callback + avatar cache eviction
+    uid = random.randint(30_000_000, 90_000_000)
+    try:
+        await StatsService.get_or_create_user(uid, "CardHero", "CardHero")
+        mock_bot = AsyncMock()
+        mock_bot.get_user_profile_photos = AsyncMock(return_value=MagicMock(photos=[]))
+        card_msg = MagicMock()
+        card_msg.from_user = MagicMock(id=uid, username="CardHero")
+        card_msg.chat = MagicMock(id=-1004455)
+        card_msg.text = "/card"
+        card_msg.reply_to_message = None
+        await cmd_card(card_msg, mock_bot)
+        mock_bot.send_photo.assert_awaited()
+
+        cb = MagicMock()
+        cb.data = "lb_img:wins"
+        cb.message = MagicMock(chat=MagicMock(id=-1004455))
+        cb.answer = AsyncMock()
+        await on_leaderboard_image(cb, mock_bot)
+        assert mock_bot.send_photo.await_count >= 2
+
+        MediaService._avatar_cache[uid] = (0.0, av_bytes)
+        assert MediaService.prune_caches(force_gc=True) >= 1
+        assert uid not in MediaService._avatar_cache
+    finally:
+        for tbl in ("users", "statistics"):
+            tbl_data = await db.load(tbl)
+            tbl_data.pop(str(uid), None)
+            await db.save(tbl, tbl_data)

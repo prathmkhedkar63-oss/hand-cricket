@@ -95,6 +95,16 @@ async def keep_alive_worker():
                 logger.debug(f"Keep-alive ping failed: {e}")
             await asyncio.sleep(600)  # Every 10 minutes (keeps Render free tier awake)
 
+async def memory_cleanup_worker():
+    """Periodically prunes bounded in-memory image/avatar caches and collects garbage for Render 512MB RAM."""
+    from bot.services.media_service import MediaService
+    while True:
+        await asyncio.sleep(1200)  # Every 20 minutes
+        try:
+            MediaService.prune_caches(force_gc=True)
+        except Exception as e:
+            logger.debug(f"Memory cleanup error: {e}")
+
 async def main():
     # 1. Initialize local tables & connect external PostgreSQL DB (if DATABASE_URL is set)
     db.initialize_tables()
@@ -108,15 +118,14 @@ async def main():
     app.state.webhook_secret = settings.resolve_webhook_secret()
     app.state.webhook_enabled = bool(settings.resolve_webhook_url())
 
-    # 3. Concurrently run FastAPI Admin API, Aiogram Bot, Keep-Alive Pinger, and 3h Cricket Fun Poster
-    from bot.services.cricket_fun_service import CricketFunService
+    # 3. Concurrently run FastAPI Admin API, Aiogram Bot, Keep-Alive Pinger, and Periodic RAM Cleanup
     from bot.services.game_service import GameService
     try:
         await asyncio.gather(
             run_fastapi(),
             run_bot(bot, dp),
             keep_alive_worker(),
-            CricketFunService.auto_poster_worker(bot)
+            memory_cleanup_worker()
         )
     finally:
         await GameService.flush_pending_balls()
