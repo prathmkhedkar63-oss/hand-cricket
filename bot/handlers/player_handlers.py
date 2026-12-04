@@ -49,7 +49,7 @@ async def _show_or_edit(callback: CallbackQuery, text: str, reply_markup=None):
 RULEBOOK_PAGES = {
     "basics": (
         "📖 <b>JPL CRICKET BOT • RULE BOOK (1/5)</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
+        "──────────\n"
         "🏏 <b>BASICS & SCORING</b>\n\n"
         "• <b>Numbers:</b> Solo Cup uses <b>1–6</b> • Host/1v1 uses <b>0–6</b>\n"
         "• <b>WICKET (OUT):</b> Bowler & Batsman pick the <b>same number</b>\n"
@@ -59,7 +59,7 @@ RULEBOOK_PAGES = {
     ),
     "ball": (
         "📖 <b>JPL CRICKET BOT • RULE BOOK (2/5)</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
+        "──────────\n"
         "🎯 <b>HOW EVERY BALL WORKS</b>\n\n"
         "1️⃣ <b>Bowler</b> types a secret number privately in <b>Bot DM</b>\n"
         "2️⃣ <b>Batsman</b> types their shot directly in the <b>Group Chat</b>\n"
@@ -69,7 +69,7 @@ RULEBOOK_PAGES = {
     ),
     "tourn": (
         "📖 <b>JPL CRICKET BOT • RULE BOOK (3/5)</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
+        "──────────\n"
         "🏆 <b>TOURNAMENT MODES</b>\n\n"
         "⚡ <b>Solo Rotation Cup (/start_solo):</b>\n"
         "• 120s countdown • Batsman rotates <b>on OUT only</b>\n"
@@ -80,7 +80,7 @@ RULEBOOK_PAGES = {
     ),
     "timers": (
         "📖 <b>JPL CRICKET BOT • RULE BOOK (4/5)</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
+        "──────────\n"
         "⏱️ <b>TIMERS, PENALTIES & SUPER OVER</b>\n\n"
         "• <b>60s Turn Timer:</b> Every bowler & batsman has 60 seconds per ball\n"
         "• <b>Bowler Timeout:</b> +6 runs to batsman + 1 warning\n"
@@ -90,7 +90,7 @@ RULEBOOK_PAGES = {
     ),
     "ai": (
         "📖 <b>JPL CRICKET BOT • RULE BOOK (5/5)</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
+        "──────────\n"
         "🤖 <b>SMART BOT & FAIR PLAY</b>\n\n"
         "• <b>/challenge_bot:</b> Play 1v1 anytime in Group or Bot DM\n"
         "• <b>Adaptive AI:</b> Tracks your patterns without cheating—bowls first in secret\n"
@@ -138,7 +138,7 @@ async def cmd_start(message: Message, bot: Bot):
         keyboard = get_group_start_keyboard()
         text = (
             f"🏏 <b>JPL CRICKET BOT</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"──────────\n"
             f"Welcome <b>{username}</b>! Pick a mode below:\n\n"
             f"⚡ <b>Solo Cup:</b> 120s automated knockout (1–6)\n"
             f"🏟️ <b>Host Tournament:</b> Team A vs Team B\n"
@@ -150,7 +150,7 @@ async def cmd_start(message: Message, bot: Bot):
     # In private chat: Clean full-fledged Main Hub
     text = (
         f"🏏 <b>JPL CRICKET BOT</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"──────────\n"
         f"Welcome, <b>{username}</b>! You're ready to play.\n\n"
         f"🎯 <b>Bowler:</b> Type your secret number in DM\n"
         f"🏏 <b>Batsman:</b> Type your shot in Group (or DM vs Bot)\n\n"
@@ -552,9 +552,9 @@ async def cmd_toss(message: Message):
     caller_tag = format_user_tag(caller.id, caller_name)
     if host_tid and opp_name:
         opp_tag = format_user_tag(opp_id, opp_name)
-        vs_line = f"⚔️ <b>{team_a_name}</b> ({caller_tag}) VS <b>{team_b_name}</b> ({opp_tag})\n\n"
+        vs_line = f"⚔️ <b>{team_a_name}</b> ({caller_tag}) vs <b>{team_b_name}</b> ({opp_tag})\n\n"
     elif opp_name:
-        vs_line = f"⚔️ <b>@{caller_name}</b> VS <b>@{opp_name}</b>\n\n"
+        vs_line = f"⚔️ <b>{caller_name.lstrip('@')}</b> vs <b>{opp_name.lstrip('@')}</b>\n\n"
     else:
         vs_line = ""
 
@@ -605,23 +605,22 @@ async def on_toss_call(callback: CallbackQuery):
 
     if not caller_won and not toss["opp_name"]:
         _active_tosses.pop(toss_id, None)
+        c_tag = format_user_tag(toss["caller_id"], toss["caller_name"])
         await callback.message.edit_text(
-            f"🪙 <b>COIN TOSS RESULT!</b>\n\n"
-            f"@{toss['caller_name']} called <b>{call.upper()}</b>.\n"
-            f"Coin landed on: <b>{outcome.upper()}</b>!\n\n"
-            f"❌ @{toss['caller_name']} lost the toss.",
+            f"🪙 <b>COIN TOSS RESULT</b>\n"
+            f"{c_tag} called <b>{call.upper()}</b> • Landed on <b>{outcome.upper()}</b>\n"
+            f"❌ {c_tag} lost the toss.",
             parse_mode="HTML"
         )
         return
 
     keyboard = get_toss_choice_keyboard(toss_id)
-    winner_tag = format_user_tag(toss["winner_id"], toss["winner_name"]) if toss["winner_id"] else f"<b>{toss['winner_name']}</b>"
+    winner_tag = format_user_tag(toss["winner_id"], toss["winner_name"]) if toss["winner_id"] else f"<b>{toss['winner_name'].lstrip('@')}</b>"
+    c_clean = toss["caller_name"].lstrip("@")
     await callback.message.edit_text(
-        f"🪙 <b>COIN TOSS RESULT!</b>\n\n"
-        f"{toss['caller_name']} called <b>{call.upper()}</b>.\n"
-        f"Coin landed on: <b>{outcome.upper()}</b>!\n\n"
-        f"🎉 {winner_tag} won the toss!\n"
-        f"Choose to <b>Bat First</b> or <b>Bowl First</b>:",
+        f"🪙 <b>COIN TOSS RESULT</b>\n"
+        f"<b>{c_clean}</b> called <b>{call.upper()}</b> • Landed on <b>{outcome.upper()}</b>\n\n"
+        f"🎉 {winner_tag} won the toss — pick <b>Bat First</b> or <b>Bowl First</b>:",
         reply_markup=keyboard,
         parse_mode="HTML"
     )
@@ -683,16 +682,16 @@ async def on_toss_pick(callback: CallbackQuery):
         )
     elif toss["opp_name"]:
         other_name = toss["opp_name"] if toss["winner_name"] == toss["caller_name"] else toss["caller_name"]
-        bat_first = toss["winner_name"] if choice == "bat" else other_name
-        bowl_first = other_name if choice == "bat" else toss["winner_name"]
-        extra = f"\n\n🏏 Batting 1st: @{bat_first}\n🎯 Bowling 1st: @{bowl_first}\n<i>Host can start with:</i> <code>/start_match @{bat_first} @{bowl_first}</code>"
+        bat_first = (toss["winner_name"] if choice == "bat" else other_name).lstrip("@")
+        bowl_first = (other_name if choice == "bat" else toss["winner_name"]).lstrip("@")
+        extra = f"\n\n🏏 Bat 1st: <b>{bat_first}</b> • 🎯 Bowl 1st: <b>{bowl_first}</b>"
     else:
         extra = ""
 
-    winner_tag = format_user_tag(toss["winner_id"], toss["winner_name"]) if toss["winner_id"] else f"<b>{toss['winner_name']}</b>"
+    winner_tag = format_user_tag(toss["winner_id"], toss["winner_name"]) if toss["winner_id"] else f"<b>{toss['winner_name'].lstrip('@')}</b>"
     decision_text = (
-        f"🪙 <b>TOSS DECISION!</b>\n\n"
-        f"🏆 {winner_tag} won the toss and elected to <b>{action_str}</b>!{extra}"
+        f"🪙 <b>TOSS DECISION</b>\n"
+        f"🏆 {winner_tag} won the toss & elected to <b>{action_str}</b>{extra}"
     )
     await callback.message.edit_text(decision_text, parse_mode="HTML")
 
@@ -816,7 +815,8 @@ async def cmd_live_score(message: Message, bot: Bot):
                 f"LIVE SCORECARD • INN {inn_obj.innings_num}",
                 {inn_obj.batsman_id: bat_av},
             )
-            await MediaService.send_generated_image(bot, chat_id, img_bytes, "live_scorecard.jpg", sb)
+            live_cap = ScoreboardFormatter.format_over_caption(target_match, inn_obj)
+            await MediaService.send_generated_image(bot, chat_id, img_bytes, "live_scorecard.jpg", live_cap)
             return
         except Exception as e:
             import logging
@@ -827,7 +827,7 @@ async def cmd_live_score(message: Message, bot: Bot):
 async def cmd_about(message: Message):
     text = (
         f"ℹ️ <b>ABOUT JPL CRICKET BOT</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"──────────\n"
         f"🏏 <b>Hand Cricket & Tournament Engine</b>\n"
         f"⚡ Private DM Bowling • Group Batting • Smart AI\n"
         f"🎬 Live MP4 Ball Clips & Generated Scorecards\n\n"
@@ -881,7 +881,7 @@ async def _build_profile_text(user_id: int) -> str:
     badge_line = " • ".join(StatsService.BADGE_LABELS.get(b, b) for b in badge_keys) or "None yet"
     return (
         f"👤 <b>PLAYER PROFILE</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"──────────\n"
         f"🏏 Player: {tag}\n"
         f"📅 Joined: {reg_date}\n"
         f"⚔️ Matches: <b>{stats.get('matches_played', 0)}</b> "
@@ -906,7 +906,7 @@ async def _build_stats_text(user_id: int) -> str:
     badge_line = ", ".join(StatsService.BADGE_LABELS.get(b, b) for b in badge_keys) or "None yet"
     return (
         f"📊 <b>ALL-ROUNDER CAREER STATS</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"──────────\n"
         f"🏏 Player: {tag}\n"
         f"<pre>"
         f"Matches : {stats['matches_played']} (W {stats['matches_won']} / L {stats['matches_lost']} / T {stats['matches_drawn']})\n"
@@ -927,9 +927,9 @@ async def _build_history_text(user_id: int) -> str:
         if isinstance(m, dict) and (m.get("player1_id") == user_id or m.get("player2_id") == user_id)
     ]
     if not user_matches:
-        return "📜 <b>RECENT MATCH HISTORY</b>\n━━━━━━━━━━━━━━━━━━━━\nNo matches played yet."
+        return "📜 <b>RECENT MATCH HISTORY</b>\n──────────\nNo matches played yet."
     user_matches.sort(key=lambda x: x.get("created_at", 0), reverse=True)
-    text = "📜 <b>RECENT MATCH HISTORY</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+    text = "📜 <b>RECENT MATCH HISTORY</b>\n──────────\n"
     for m in user_matches[:5]:
         p1 = (m.get("player1_username") or "P1").lstrip("@")
         p2 = (m.get("player2_username") or "P2").lstrip("@")
@@ -984,7 +984,7 @@ async def cmd_leaderboard(message: Message):
     lb = await db.load("leaderboard")
     wins_list = lb.get("global_wins", [])[:10]
 
-    text = "🏆 <b>JPL CRICKET BOT • LEADERBOARD (WINS)</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+    text = "🏆 <b>JPL CRICKET BOT • LEADERBOARD (WINS)</b>\n──────────\n"
     if not wins_list:
         text += "No match records yet. Be the first to win!"
     else:
@@ -1036,7 +1036,7 @@ async def on_leaderboard_category(callback: CallbackQuery):
         await callback.answer("Invalid category.")
         return
 
-    text = f"<b>{title}</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+    text = f"<b>{title}</b>\n──────────\n"
     if not items:
         text += "No records available for this category yet."
     else:
@@ -1084,13 +1084,13 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
     if action == "main":
         if is_group:
             text = (
-                f"🏏 <b>JPL CRICKET BOT</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+                f"🏏 <b>JPL CRICKET BOT</b>\n──────────\n"
                 f"Pick a mode below to start playing:"
             )
             await _show_or_edit(callback, text, reply_markup=get_group_start_keyboard())
         else:
             text = (
-                f"🏏 <b>JPL CRICKET BOT</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+                f"🏏 <b>JPL CRICKET BOT</b>\n──────────\n"
                 f"Welcome, <b>{username}</b>! Choose an option below:"
             )
             await _show_or_edit(callback, text, reply_markup=get_dm_start_keyboard())
@@ -1138,7 +1138,7 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
 
     if action == "about":
         text = (
-            f"ℹ️ <b>ABOUT JPL CRICKET BOT</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+            f"ℹ️ <b>ABOUT JPL CRICKET BOT</b>\n──────────\n"
             f"🏏 <b>Hand Cricket & Tournament Engine</b>\n"
             f"⚡ Private DM Bowling • Group Batting • Smart AI\n"
             f"🎬 Live MP4 Ball Clips & Generated Scorecards\n\n"
@@ -1151,7 +1151,7 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
 
     if action == "help":
         text = (
-            f"📋 <b>JPL CRICKET BOT • COMMANDS</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+            f"📋 <b>JPL CRICKET BOT • COMMANDS</b>\n──────────\n"
             f"• /start – Main Menu\n"
             f"• /challenge_bot – 1v1 vs Smart Bot\n"
             f"• /score – Live Scorecard Image\n"
@@ -1169,9 +1169,9 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
         tournaments = await db.load("tournaments")
         active = [t for t in tournaments.values() if isinstance(t, dict) and t.get("status") in ["registration", "countdown", "active"]]
         if not active:
-            text = "🏆 <b>TOURNAMENTS</b>\n━━━━━━━━━━━━━━━━━━━━\nNo active tournaments right now. Use /start_solo or /start_tournament in a group!"
+            text = "🏆 <b>TOURNAMENTS</b>\n──────────\nNo active tournaments right now. Use /start_solo or /start_tournament in a group!"
         else:
-            text = "🏆 <b>ACTIVE TOURNAMENTS</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+            text = "🏆 <b>ACTIVE TOURNAMENTS</b>\n──────────\n"
             for t in active[:6]:
                 text += f"• <b>{t.get('name')}</b> ({t.get('mode', '').upper()} • {t.get('status', '').upper()})\n"
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Main Menu", callback_data="hub:main")]])

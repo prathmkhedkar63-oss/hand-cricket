@@ -205,9 +205,10 @@ class SoloTournamentService:
             task.cancel()
 
         try:
+            actor_clean = (actor_username or str(actor_id)).lstrip("@")
             await bot_instance.send_message(
                 chat_id=t["group_chat_id"],
-                text=f"⚡ <b>FORCE START!</b>\n🏆 <b>{t['name']}</b> launched early by @{actor_username}!",
+                text=f"⚡ <b>FORCE START!</b>\n🏆 <b>{t['name']}</b> launched early by <b>{actor_clean}</b>.",
                 parse_mode="HTML"
             )
         except Exception as e:
@@ -367,27 +368,6 @@ class SoloTournamentService:
         ]
         await db.save("tournaments", tournaments)
 
-        # Announce Solo Rotation lineup in group
-        order_lines = []
-        for idx, p in enumerate(t["solo_roster"], 1):
-            role_tag = " 🏏 <i>(Batting 1st)</i>" if idx == 1 else (" 🎯 <i>(Bowling Over 1)</i>" if idx == 2 else "")
-            order_lines.append(f"{idx}. <b>{p['username']}</b>{role_tag}")
-
-        bracket_text = (
-            f"🚀 <b>JPL CRICKET BOT • SOLO TOURNAMENT STARTED!</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"🏆 <b>{t['name']}</b>\n"
-            f"👥 <b>Player Order ({len(t['solo_roster'])} Players):</b>\n"
-            + "\n".join(order_lines) + "\n\n"
-            f"• Batsman rotates <b>only on OUT</b>\n"
-            f"• Bowler rotates every <b>6 balls</b> (or mid-over if bowler takes strike)"
-        )
-
-        try:
-            await bot_instance.send_message(chat_id=t["group_chat_id"], text=bracket_text, parse_mode="HTML")
-        except Exception as e:
-            logger.error(f"Failed to announce tournament start: {e}")
-
-        # Start the Solo Rotation match
+        # Start the Solo Rotation match (announces on_ready clip + lineup together, avoiding double posts)
         from bot.services.game_service import GameService
         await GameService.start_solo_rotation_match(t, t["solo_roster"], bot_instance)

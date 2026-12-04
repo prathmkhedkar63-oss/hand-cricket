@@ -53,13 +53,13 @@ async def on_private_typed_input(message: Message, bot: Bot):
         await GameService.react_positive(message)
         if is_vs_bot:
             await message.reply(
-                f"🔒 <b>BALL DELIVERED: {number}</b>\n🤖 @HandCricketAI is playing its shot...",
+                f"🔒 Bowled <b>{number}</b> — @HandCricketAI batting...",
                 parse_mode="HTML"
             )
         success, msg = await GameService.handle_bowler_delivery(bowl_match.match_id, user_id, number, bot)
         if success and not is_vs_bot:
             await message.reply(
-                f"🔒 <b>BALL DELIVERED!</b>\n\nYour secret delivery: <b>{number}</b>\n\nWaiting for @{bowl_match.current_batsman_username} to bat!",
+                f"🔒 Bowled <b>{number}</b>! Waiting for <b>{bowl_match.current_batsman_username.lstrip('@')}</b> to bat.",
                 parse_mode="HTML"
             )
         elif not success:
@@ -112,10 +112,12 @@ async def on_group_typed_input(message: Message, bot: Bot):
                     break
         return
 
-    # Validate numeric input when active batsman's turn is expected
+    # Validate numeric input; silently ignore multi-word chat conversation while waiting
     if not raw.isdigit():
+        if " " in raw:
+            return
         await message.reply(
-            f"⚠️ Invalid input! Please type a number between {target_match.min_number} and {target_match.max_number} to play your shot."
+            f"⚠️ Invalid input! Type a number between {target_match.min_number} and {target_match.max_number} to play your shot."
         )
         return
 

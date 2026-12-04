@@ -1,273 +1,176 @@
 import random
-from typing import List, Optional, Dict
+from typing import Dict, List, Optional
+
 
 class CommentaryEngine:
     """
-    Dynamic Cricket Commentary Engine using randomized word sets and phrase builders
-    for scores 0-6, wickets, 50s, 100s, fastest milestones, and special achievements.
+    Dynamic Cricket Commentary Engine producing crisp, natural 2-line broadcast
+    commentary for deliveries (0-6, wickets) plus milestone shoutouts.
     """
 
+    # Note: Keep shot descriptions free of unrelated digits (0-6) and capitalized "Ov"
+    # so random selections never accidentally reveal hidden bowler numbers or look like overs.
     WORD_SETS: Dict[str, Dict[str, List[str]]] = {
         "0": {
             "openers": [
-                "Tight line and length!",
-                "Watchful defense!",
-                "Sharp delivery from {bowler}!",
-                "No room given!",
-                "Solid block!"
-            ],
-            "middles": [
-                "{batsman} taps it back down the pitch",
-                "{bowler} beats the outside edge",
-                "{batsman} plays it straight to the fielder",
-                "Good bounce and carry forces {batsman} to leave it",
-                "Accurate yorker length keeps {batsman} quiet"
+                "Tight channel outside off from {bowler} — {batsman} shoulders arms cleanly.",
+                "{bowler} nails the yorker length and {batsman} digs it out in time.",
+                "{batsman} beaten on the outside edge by sharp seam movement from {bowler}.",
+                "Crisp forward defense from {batsman}, tapped straight back to {bowler}.",
+                "{bowler} cramps {batsman} for room with a heavy back-of-a-length ball.",
             ],
             "closers": [
-                "Dot ball.",
-                "No run taken.",
-                "Pressure building!",
-                "Advantage bowler!",
-                "Clean dot delivery."
-            ]
+                "Clean dot ball — quiet pressure builds.",
+                "No gap found at all.",
+                "Sharp control from {bowler}.",
+                "Nothing given away there.",
+            ],
         },
         "1": {
             "openers": [
-                "Quick single!",
-                "Smart cricket!",
-                "Gentle tap!",
-                "Soft hands!",
-                "Alert running!"
-            ],
-            "middles": [
-                "{batsman} nudges it into the gap",
-                "{batsman} works it down to third man",
-                "{batsman} pushes it past mid-on",
-                "{batsman} glides it behind square",
-                "{batsman} tucks it neatly off the pads"
+                "{batsman} glides {bowler} softly behind square with deft wrists.",
+                "Worked neatly off the hips by {batsman} into the leg-side pocket.",
+                "Alert push past mid-on from {batsman} and they glide through immediately.",
+                "{batsman} drops it softly in front of cover to beat {bowler}'s ring.",
+                "{batsman} steers {bowler} calmly down toward third man for a single.",
             ],
             "closers": [
-                "Strike rotated.",
-                "Easy 1 run added.",
-                "Keeps the scoreboard ticking.",
-                "Good hustle between the wickets!",
-                "+1 to the total."
-            ]
+                "Smart rotation keeps things moving.",
+                "Easy single picked up.",
+                "Crisp calling between the wickets.",
+                "Strike rotated effortlessly.",
+            ],
         },
         "2": {
             "openers": [
-                "Crisp placement!",
-                "Good running!",
-                "Nice wristwork!",
-                "Clever shot!",
-                "Well judged!"
-            ],
-            "middles": [
-                "{batsman} threads it into the deep",
-                "{batsman} flicks it through mid-wicket",
-                "{batsman} punches it wide of cover",
-                "{batsman} steers it past backward point",
-                "{batsman} finds the vacant pocket"
+                "Punched cleanly through extra cover by {batsman} — plenty of open grass.",
+                "{batsman} flicks {bowler} past square leg and turns hard for the second.",
+                "Steered finely past backward point as {batsman} sprints back smoothly.",
+                "{batsman} whips {bowler} through wide mid-wicket, stopping just inside the rope.",
+                "{batsman} threads the gap between cover and point with sweet timing.",
             ],
             "closers": [
-                "They sprint back for 2!",
-                "Comfortable couple of runs.",
-                "Great fitness on display!",
-                "2 runs cleanly pocketed.",
-                "Sharp calling for two!"
-            ]
+                "Two well-judged runs on the board.",
+                "Rapid legs turn one into two.",
+                "Clean placement and sharp running.",
+                "Collected a tidy pair.",
+            ],
         },
         "3": {
             "openers": [
-                "Brilliant running!",
-                "Outfield slows it down!",
-                "Superb placement!",
-                "All-out sprint!",
-                "Tireless running!"
-            ],
-            "middles": [
-                "{batsman} drives it deep into the outfield",
-                "{batsman} lofts it just short of the boundary",
-                "{batsman} slices it past the diving fielder",
-                "{batsman} times it well towards long-on",
-                "{batsman} threads the needle through extra cover"
+                "{batsman} drives {bowler} airily past mid-off — deep cover gives full chase!",
+                "Sliced high over backward point by {batsman}, dying before the cushion.",
+                "{batsman} times it sweetly down toward long-on, forcing a lung-busting relay.",
+                "Lofted smoothly into the deep pocket — {batsman} pushes for the third immediately.",
+                "{batsman} clips {bowler} past mid-wicket as fielders scramble from the boundary.",
             ],
             "closers": [
-                "They complete 3 hard-earned runs!",
-                "Great effort brings 3 runs!",
-                "Three runs added to the tally!",
-                "Fielder slides to save the fourth!",
-                "Exhausting three runs!"
-            ]
+                "Three hard-earned runs thanks to a diving save on the rope.",
+                "Outstanding hustle brings three!",
+                "Exhausting sprint rewarded with three.",
+                "Fielder slides just in time to cut off four.",
+            ],
         },
         "4": {
             "openers": [
-                "CRACKING SHOT!",
-                "PURE TIMING!",
-                "SHOT OF THE DAY!",
-                "PIERCED THE GAP!",
-                "CLASSY STROKE!"
-            ],
-            "middles": [
-                "{batsman} unleashes a glorious cover drive",
-                "{batsman} hammers it past point",
-                "{batsman} flicks it effortlessly off the toes",
-                "{batsman} pulls it fiercely in front of square",
-                "{batsman} leans in and caresses it through mid-off"
+                "{batsman} leans into a textbook cover drive off {bowler} — pure velvet!",
+                "Short from {bowler} and hammered fiercely in front of square by {batsman}!",
+                "{batsman} frees his arms and slashes {bowler} square past point.",
+                "{batsman} flicks {bowler} effortlessly off the toes into open grass.",
+                "{batsman} punches cleanly past mid-off before anyone can even twitch.",
             ],
             "closers": [
-                "Races away for FOUR! 🔥",
-                "4 runs! The crowd loves it! ⚡",
-                "One bounce and into the fence — FOUR!",
-                "No chance for the fielder — 4 runs!",
-                "Rocket to the boundary for FOUR!"
-            ]
+                "Races across the turf for four!",
+                "One bounce into the fence — four runs!",
+                "Bullets to the rope without lifting a finger.",
+                "Pierced the ring cleanly for four.",
+            ],
         },
         "5": {
             "openers": [
-                "UNBELIEVABLE!",
-                "RARE FIVE!",
-                "CHAOS IN THE FIELD!",
-                "BONUS RUNS!",
-                "WHAT A TURN OF EVENTS!"
-            ],
-            "middles": [
-                "{batsman} steals three and an overthrow adds two more",
-                "{batsman} finds the gap and {bowler}'s fielders misfield",
-                "{batsman} dashes through while the throw misses the stumps",
-                "Wild throw from the deep gifts extra runs to {batsman}"
+                "{batsman} dashes through on a misfield as a wild relay misses the stumps!",
+                "Chaos off {bowler} — three run, plus an overthrow off {batsman}'s push!",
+                "{batsman} sprints across while the throw sails past the keeper to the cushion.",
+                "{batsman} sneaks extra bonus runs after a fumble off {bowler}'s delivery.",
             ],
             "closers": [
-                "5 huge runs added!",
-                "A rare 5-run haul!",
-                "Every run counts — +5!",
-                "Pressure mounts on {bowler}!"
-            ]
+                "Five precious bonus runs!",
+                "Costly overthrow gifts five.",
+                "Huge pressure swings onto {bowler}!",
+            ],
         },
         "6": {
             "openers": [
-                "BOOM! MAXIMUM!",
-                "OUT OF THE PARK!",
-                "MONSTER HIT!",
-                "INTO THE STANDS!",
-                "PURE CARNAGE!"
-            ],
-            "middles": [
-                "{batsman} launches {bowler} high over long-on",
-                "{batsman} smokes a colossal slog-sweep",
-                "{batsman} dances down and sends it into orbit",
-                "{batsman} connects sweetly off the meat of the bat",
-                "{batsman} deposits {bowler} into the top tier"
+                "{batsman} launches {bowler} cleanly over long-on — miles into the night sky!",
+                "In the arc and dispatched! {batsman} smokes {bowler} straight down the ground.",
+                "{batsman} steps out, meets {bowler} on the full, and deposits it into the top tier!",
+                "Whipped off the front pad by {batsman} — effortless six over deep square!",
+                "{batsman} clears his front leg and clobbers {bowler} out of the arena!",
             ],
             "closers": [
-                "SIX RUNS! 🚀",
-                "Clean over the ropes for 6! 💥",
-                "Fetch that from the stands — SIX!",
-                "Massive 6! What a strike!",
-                "6 runs! Absolute fireworks! 🎆"
-            ]
+                "Fetch that from row ten — huge six!",
+                "Clean off the screws for a maximum!",
+                "Flat, fierce, and sailing way past the ropes!",
+                "Absolute fireworks off the sweet spot!",
+            ],
         },
         "wicket": {
             "openers": [
-                "TIMBER!!",
-                "CLEAN BOWLED!",
-                "HUGE BREAKTHROUGH!",
-                "GONE! WHAT A BALL!",
-                "STUMPS SHATTERED!"
-            ],
-            "middles": [
-                "{bowler} outfoxes {batsman} completely",
-                "{batsman} walks straight into {bowler}'s trap",
-                "Deadly delivery from {bowler} crashes into the stumps",
-                "{bowler} outsmarts {batsman} with a vicious change of pace",
-                "{batsman} swings and misses — absolute perfection from {bowler}"
+                "TIMBER! {bowler} sneaks through the gate and rattles {batsman}'s stumps!",
+                "Cleaned up! {bowler} changes pace brilliantly and {batsman} swings right past it.",
+                "Dragged on! {batsman} goes for the big heave and {bowler} wins the battle.",
+                "Corker from {bowler} — crashes straight into the base of {batsman}'s off stump!",
+                "{batsman} walks straight into {bowler}'s trap with a sharp breakthrough!",
             ],
             "closers": [
-                "{batsman} has to walk back! 💥",
-                "Massive wicket for {bowler}! 🎯",
-                "Celebrations erupt! OUT!",
-                "Big blow to the batting side!",
-                "Match-turning dismissal!"
-            ]
-        }
+                "Massive strike — {batsman} has to walk back!",
+                "Stumps shattered! Huge moment from {bowler}.",
+                "Deadly accuracy turns the contest around!",
+                "Breakthrough right when {bowler} needed it!",
+            ],
+        },
     }
 
     MILESTONE_SETS: Dict[str, Dict[str, List[str]]] = {
         "50": {
-            "openers": ["🌟 HALF-CENTURY!", "👏 FIFTY UP!", "🔥 BRILLIANT 50!"],
-            "middles": [
-                "{batsman} raises the bat after a stellar knock",
-                "{batsman} reaches 50 runs in commanding style",
-                "What a composed innings from {batsman} to bring up 50"
-            ],
-            "closers": ["Standing ovation! 👏", "Pure class!", "Keep going!"]
+            "openers": ["HALF-CENTURY! {batsman} raises the bat after a stellar knock."],
+            "closers": ["50 runs in commanding style!"],
         },
         "fastest_50": {
-            "openers": ["⚡ LIGHTNING 50!", "🚀 BLISTERING HALF-CENTURY!", "🔥 RECORD PACE!"],
-            "middles": [
-                "{batsman} storms to 50 in just {balls} balls",
-                "Unstoppable hitting! {batsman} smashes a rapid 50 in {balls} deliveries",
-                "Pure mayhem — {batsman} races to a 50-run blitz in {balls} balls"
-            ],
-            "closers": ["Strike rate off the charts! 💥", "Sensational knock!", "Bowlers have nowhere to hide!"]
+            "openers": ["LIGHTNING HALF-CENTURY! {batsman} storms to 50 in just {balls} balls."],
+            "closers": ["Unstoppable striking — bowlers have nowhere to hide!"],
         },
         "100": {
-            "openers": ["💯 CENTURY!!", "👑 MAGNIFICENT 100!", "🏆 TON UP!"],
-            "middles": [
-                "{batsman} reaches a glorious 100 runs",
-                "Take a bow, {batsman}! A masterclass century",
-                "{batsman} brings up triple figures with sheer dominance"
-            ],
-            "closers": ["Historic innings! 🎉", "Absolute legend!", "Unforgettable knock!"]
+            "openers": ["CENTURY! Take a bow, {batsman} — a magnificent 100 runs."],
+            "closers": ["Absolute masterclass innings!"],
         },
         "fastest_100": {
-            "openers": ["👑🔥 RECORD-SHATTERING 100!", "🚀⚡ SUPERSONIC CENTURY!"],
-            "middles": [
-                "{batsman} demolishes the attack for a 100 in just {balls} balls",
-                "Blink and you missed it! {batsman} blasts 100 in {balls} balls"
-            ],
-            "closers": ["All-time great display! 🏆", "Pure destruction!"]
+            "openers": ["SUPERSONIC CENTURY! {batsman} blasts 100 in just {balls} balls."],
+            "closers": ["Record-pace destruction!"],
         },
         "golden_duck": {
-            "openers": ["🦆 GOLDEN DUCK!", "😱 FIRST-BALL STUNNER!"],
-            "middles": [
-                "{batsman} departs on the very first delivery for 0",
-                "Nightmare start for {batsman} — out first ball without scoring"
-            ],
-            "closers": ["{bowler} strikes immediately! 🎯", "Instant disaster!"]
+            "openers": ["GOLDEN DUCK! {batsman} departs first ball for 0."],
+            "closers": ["{bowler} strikes immediately!"],
         },
         "duck": {
-            "openers": ["🦆 OUT FOR A DUCK!", "😬 ZERO ON THE BOARD!"],
-            "middles": [
-                "{batsman} heads back without troubling the scorers",
-                "Tough break for {batsman}, dismissed for 0 runs"
-            ],
-            "closers": ["{bowler} wins the battle!", "Back to the pavilion!"]
+            "openers": ["OUT FOR A DUCK! {batsman} heads back without scoring."],
+            "closers": ["{bowler} wins the battle early."],
         },
         "hat_trick_sixes": {
-            "openers": ["🎆 HAT-TRICK OF SIXES!", "🚀 THREE IN A ROW!"],
-            "middles": [
-                "{batsman} has smashed 3 consecutive maximums",
-                "6, 6, 6! {batsman} is teeing off at will"
-            ],
-            "closers": ["Absolute carnage! 🔥", "Bowler under serious fire!"]
+            "openers": ["HAT-TRICK OF SIXES! THREE IN A ROW! {batsman} blasts 6, 6, 6!"],
+            "closers": ["Pure carnage off the bat!"],
         },
         "quickfire_30": {
-            "openers": ["⚡ QUICKFIRE 30!", "🔥 BLAZING START!"],
-            "middles": [
-                "{batsman} races past 30 runs in just {balls} balls",
-                "Explosive cameo from {batsman} — 30+ in {balls} deliveries"
-            ],
-            "closers": ["Momentum completely shifted!"]
-        }
+            "openers": ["QUICKFIRE 30! {batsman} storms past 30 in {balls} balls."],
+            "closers": ["Momentum flips completely!"],
+        },
     }
 
     @classmethod
     def _build_sentence(cls, word_set: Dict[str, List[str]], **kwargs) -> str:
         opener = random.choice(word_set["openers"]).format(**kwargs)
-        middle = random.choice(word_set["middles"]).format(**kwargs)
         closer = random.choice(word_set["closers"]).format(**kwargs)
-        return f"{opener} {middle}.\n{closer}"
+        return f"{opener}\n{closer}"
 
     @classmethod
     def generate_ball_commentary(
@@ -279,11 +182,9 @@ class CommentaryEngine:
         prev_runs: int,
         new_runs: int,
         ball_number: int,
-        recent_runs: Optional[List[int]] = None
+        recent_runs: Optional[List[int]] = None,
     ) -> Dict[str, Optional[str]]:
-        """
-        Generates 2-line randomized ball commentary (without @ pings) plus milestone/achievement shoutouts.
-        """
+        """Generates crisp 2-line randomized ball commentary (zero @ pings) plus milestone callouts."""
         batsman = f"<b>{batsman_username.lstrip('@')}</b>"
         bowler = f"<b>{bowler_username.lstrip('@')}</b>"
         ctx = {"batsman": batsman, "bowler": bowler, "balls": ball_number}
@@ -293,30 +194,25 @@ class CommentaryEngine:
         commentary = cls._build_sentence(word_set, **ctx)
 
         achievements: List[str] = []
-
         if is_wicket:
             if new_runs == 0 and ball_number == 1:
                 achievements.append(cls._build_sentence(cls.MILESTONE_SETS["golden_duck"], **ctx))
             elif new_runs == 0:
                 achievements.append(cls._build_sentence(cls.MILESTONE_SETS["duck"], **ctx))
         else:
-            # 100 Milestone
             if prev_runs < 100 <= new_runs:
                 m_key = "fastest_100" if ball_number <= 25 else "100"
                 achievements.append(cls._build_sentence(cls.MILESTONE_SETS[m_key], **ctx))
-            # 50 Milestone
             elif prev_runs < 50 <= new_runs:
                 m_key = "fastest_50" if ball_number <= 15 else "50"
                 achievements.append(cls._build_sentence(cls.MILESTONE_SETS[m_key], **ctx))
-            # Quickfire 30
             elif prev_runs < 30 <= new_runs and ball_number <= 8:
                 achievements.append(cls._build_sentence(cls.MILESTONE_SETS["quickfire_30"], **ctx))
 
-            # Hat-trick of 6s
             if recent_runs and len(recent_runs) >= 3 and recent_runs[-3:] == [6, 6, 6]:
                 achievements.append(cls._build_sentence(cls.MILESTONE_SETS["hat_trick_sixes"], **ctx))
 
         return {
             "commentary": commentary,
-            "achievement": "\n".join(achievements) if achievements else None
+            "achievement": "\n".join(achievements) if achievements else None,
         }

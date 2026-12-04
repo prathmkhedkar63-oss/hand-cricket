@@ -287,7 +287,7 @@ async def test_typed_inputs_dm_button_reactions_and_challenge_bot():
     # Bot was bowler, so it already bowled its secret choice immediately!
     assert match.pending_bowler_number is not None
 
-    # 3. Non-numeric input in group by active batsman -> validation error reply
+    # 3. Non-numeric single-word input triggers validation hint; multi-word chat banter is ignored
     bad_msg = MagicMock()
     bad_msg.from_user = MagicMock(id=3001)
     bad_msg.chat = MagicMock(id=-100888999)
@@ -297,6 +297,14 @@ async def test_typed_inputs_dm_button_reactions_and_challenge_bot():
     await on_group_typed_input(bad_msg, mock_bot)
     bad_msg.reply.assert_awaited_once()
     assert "Invalid input" in bad_msg.reply.call_args[0][0]
+
+    chat_msg = MagicMock()
+    chat_msg.from_user = MagicMock(id=3001)
+    chat_msg.chat = MagicMock(id=-100888999)
+    chat_msg.text = "nice shot bro"
+    chat_msg.reply = AsyncMock()
+    await on_group_typed_input(chat_msg, mock_bot)
+    chat_msg.reply.assert_not_awaited()
 
     # 4. Valid typed number in group -> resolves ball & triggers positive reaction
     good_msg = MagicMock()
@@ -716,3 +724,21 @@ async def test_score_image_fix_html_caption_and_cpu_ram_optimizations():
             tbl_data = await db.load(tbl)
             tbl_data.pop(str(uid), None)
             await db.save(tbl, tbl_data)
+
+    # 5. Clean natural 2-line commentary never leaks stray digits or "Ov", and image captions stay concise
+    from game_engine.commentary import CommentaryEngine
+    from game_engine.scoreboard import ScoreboardFormatter
+    for key, wset in CommentaryEngine.WORD_SETS.items():
+        for tmpl in wset["openers"] + wset["closers"]:
+            assert "Ov" not in tmpl and "@" not in tmpl
+            for d in "0123456":
+                assert d not in tmpl
+    m_cap = GameEngine.create_match(f"m_cap_{uuid.uuid4().hex[:4]}", 101, "Alpha", 202, "Bravo", max_balls=12)
+    GameEngine.record_bowler_choice(m_cap, 202, 4)
+    GameEngine.record_batsman_choice(m_cap, 101, 6)
+    ov_cap = ScoreboardFormatter.format_over_caption(m_cap, m_cap.first_innings)
+    assert len(ov_cap.splitlines()) <= 3 and "━━━━" not in ov_cap
+    m_cap.winner_username = "Alpha"
+    m_cap.result_text = "Alpha won by 6 runs!"
+    mt_cap = ScoreboardFormatter.format_match_caption(m_cap)
+    assert len(mt_cap.splitlines()) <= 3 and "Alpha" in mt_cap
