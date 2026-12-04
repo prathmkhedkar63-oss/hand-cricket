@@ -281,17 +281,23 @@ class ScoreboardImageGenerator:
     """Renders lightweight in-memory JPEG scoreboards for Over End and Match End."""
 
     @staticmethod
-    def render_over_card(match: MatchState, innings: InningsState, title_override: Optional[str] = None) -> bytes:
-        W, H = 800, 390
+    def render_over_card(
+        match: MatchState,
+        innings: InningsState,
+        title_override: Optional[str] = None,
+        avatars: Optional[Dict[int, Optional[bytes]]] = None,
+    ) -> bytes:
+        avatars = avatars or {}
+        W, H = 800, 410
         img = _draw_gradient_bg(W, H)
         draw = ImageDraw.Draw(img)
 
         f_brand = _load_font(18, bold=True)
-        f_title = _load_font(26, bold=True)
-        f_score = _load_font(46, bold=True)
-        f_sub = _load_font(20, bold=False)
-        f_bold = _load_font(20, bold=True)
-        f_small = _load_font(16, bold=False)
+        f_title = _load_font(25, bold=True)
+        f_score = _load_font(44, bold=True)
+        f_sub = _load_font(19, bold=False)
+        f_bold = _load_font(19, bold=True)
+        f_small = _load_font(15, bold=False)
 
         over_num = max(1, match.solo_completed_overs if match.is_solo_rotation else (innings.balls // 6))
         # Header bar
@@ -304,46 +310,56 @@ class ScoreboardImageGenerator:
         header_right = title_override or default_hdr
         _draw_text(draw, (W - 28, 17), header_right, font=f_brand, fill=(220, 230, 245), anchor="ra")
 
-        # Main score card
-        draw.rounded_rectangle([24, 74, W - 24, 198], radius=14, fill=(22, 34, 64), outline=(54, 78, 128), width=2)
-        bat_name = _clean_name(innings.batsman_username, 18)
-        bowl_name = _clean_name(innings.bowler_username, 18)
-        draw.text((44, 90), f"BAT: {bat_name}", font=f_title, fill=(255, 255, 255))
-        draw.text((44, 126), f"BOWL: {bowl_name}", font=f_sub, fill=(170, 188, 218))
+        # Main score card with batter mini-avatar
+        draw.rounded_rectangle([24, 72, W - 24, 206], radius=14, fill=(22, 34, 64), outline=(54, 78, 128), width=2)
+        bat_name = _clean_name(innings.batsman_username, 17)
+        bowl_name = _clean_name(innings.bowler_username, 17)
+        _draw_avatar_circle(img, draw, 62, 114, 24, bat_name, avatars.get(innings.batsman_id))
+        draw.text((98, 86), f"BAT: {bat_name}", font=f_title, fill=(255, 255, 255))
+        draw.text((98, 120), f"BOWL: {bowl_name}", font=f_sub, fill=(170, 188, 218))
 
         score_str = f"{innings.runs} ({innings.balls}b)" if match.is_solo_rotation else f"{innings.runs}/{innings.wickets}"
         overs_str = f"({match.solo_completed_overs}.{match.solo_over_balls} Ov)" if match.is_solo_rotation else f"({_format_overs(innings.balls)} Ov)"
         crr = (innings.runs / (innings.balls / 6.0)) if innings.balls > 0 else 0.0
-        _draw_text(draw, (W - 44, 86), score_str, font=f_score, fill=(255, 215, 70), anchor="ra")
-        _draw_text(draw, (W - 44, 142), f"{overs_str}  •  CRR {crr:.2f}", font=f_sub, fill=(195, 212, 238), anchor="ra")
+        _draw_text(draw, (W - 44, 82), score_str, font=f_score, fill=(255, 215, 70), anchor="ra")
+        _draw_text(draw, (W - 44, 136), f"{overs_str}  •  CRR {crr:.2f}", font=f_sub, fill=(195, 212, 238), anchor="ra")
 
-        # Chase info if 2nd innings
+        # Color-coded Chase Progress Bar (2nd innings) or Boundary/Proj Ticker
         if innings.innings_num == 2 and innings.target:
             need = max(0, innings.target - innings.runs)
             rem = max(0, match.max_balls - innings.balls) if match.max_balls > 0 else 0
             rrr = (need / (rem / 6.0)) if rem > 0 else 0.0
-            chase_txt = f"Target {innings.target} • Need {need} off {rem} balls (RRR {rrr:.2f})" if match.max_balls > 0 else f"Target {innings.target} • Need {need} more"
-            draw.text((44, 166), chase_txt, font=f_small, fill=(110, 230, 165))
+            bar_col = (48, 198, 120) if rrr <= max(crr, 6.0) else ((235, 168, 28) if rrr <= 14.0 else (220, 56, 72))
+            pct = min(1.0, innings.runs / max(1, innings.target))
+            draw.rounded_rectangle([42, 162, 340, 174], radius=6, fill=(12, 20, 38))
+            fill_w = max(8, int(298 * pct))
+            draw.rounded_rectangle([42, 162, 42 + fill_w, 174], radius=6, fill=bar_col)
+            chase_txt = f"Need {need} off {rem}b (RRR {rrr:.2f})" if match.max_balls > 0 else f"Target {innings.target} • Need {need}"
+            draw.text((356, 159), chase_txt, font=f_small, fill=bar_col)
         else:
-            draw.text((44, 166), f"Boundaries: {innings.fours}x4  •  {innings.sixes}x6", font=f_small, fill=(160, 185, 220))
+            proj = int(round(crr * (match.max_balls / 6.0))) if match.max_balls > 0 else 0
+            proj_txt = f"  •  PROJ {proj}" if proj > 0 else ""
+            draw.text((44, 162), f"Boundaries: {innings.fours}x4  •  {innings.sixes}x6{proj_txt}", font=f_small, fill=(160, 185, 220))
 
         # This over balls strip
-        draw.text((28, 214), "THIS OVER:", font=f_bold, fill=(200, 215, 240))
+        draw.text((28, 222), "THIS OVER:", font=f_bold, fill=(200, 215, 240))
         last_balls = (match.solo_over_recent_balls if match.is_solo_rotation else innings.recent_balls)[-6:]
         start_x = 165
         for idx, token in enumerate(last_balls):
             cx = start_x + idx * 54
-            cy = 225
+            cy = 232
             bg, fg = _pill_color(token)
             draw.ellipse([cx - 20, cy - 20, cx + 20, cy + 20], fill=bg)
             _draw_text(draw, (cx, cy), str(token).upper(), font=f_bold, fill=fg, anchor="mm")
 
         # Best performance / Over highlight box
         hl_title, hl_detail = _over_highlight(innings, match)
-        draw.rounded_rectangle([24, 270, W - 24, 362], radius=12, fill=(18, 46, 56), outline=(52, 168, 128), width=2)
-        draw.text((44, 286), hl_title, font=f_bold, fill=(110, 240, 180))
-        draw.text((44, 318), hl_detail, font=f_sub, fill=(240, 248, 255))
+        draw.rounded_rectangle([24, 278, W - 24, 370], radius=12, fill=(18, 46, 56), outline=(52, 168, 128), width=2)
+        draw.text((44, 294), hl_title, font=f_bold, fill=(110, 240, 180))
+        draw.text((44, 326), hl_detail, font=f_sub, fill=(240, 248, 255))
 
+        # Bottom ticker
+        draw.text((28, 382), f"LIVE BROADCAST  •  4s: {innings.fours}  •  6s: {innings.sixes}  •  CRR: {crr:.2f}", font=f_small, fill=(140, 162, 198))
         return _to_jpeg_bytes(img)
 
     @staticmethod
@@ -427,8 +443,10 @@ class ScoreboardImageGenerator:
                 (412, y_cursor, W - 24, y_cursor + 162, t2_tag[:26], match.second_innings),
             ]
             for x1, y1, x2, y2, tag, inn in boxes:
-                draw.rounded_rectangle([x1, y1, x2, y2], radius=14, fill=(22, 34, 64), outline=(54, 78, 128), width=2)
-                draw.text((x1 + 18, y1 + 14), tag, font=f_small, fill=(235, 168, 28))
+                is_win_side = bool(inn and match.winner_id and inn.batsman_id == match.winner_id)
+                box_outline = (245, 195, 55) if is_win_side else (54, 78, 128)
+                draw.rounded_rectangle([x1, y1, x2, y2], radius=14, fill=(22, 34, 64), outline=box_outline, width=3 if is_win_side else 2)
+                draw.text((x1 + 18, y1 + 14), f"🏆 {tag}" if is_win_side else tag, font=f_small, fill=(245, 210, 80) if is_win_side else (235, 168, 28))
                 if inn:
                     bat = _clean_name(inn.batsman_username, 15)
                     _draw_avatar_circle(img, draw, x2 - 42, y1 + 42, 22, bat, avatars.get(inn.batsman_id))
@@ -456,11 +474,14 @@ class ScoreboardImageGenerator:
         _draw_text(draw, (W // 2, y_cursor + 32), result_line[:56], font=f_title, fill=(255, 255, 255), anchor="mm")
         y_cursor += 78
 
-        # Best Performance / MVP box
+        # Best Performance / MVP box with MOTM circular avatar
         mvp_title, mvp_line = _compute_best_performance(match)
         draw.rounded_rectangle([24, y_cursor, W - 24, y_cursor + 84], radius=12, fill=(38, 30, 62), outline=(235, 168, 28), width=2)
-        draw.text((44, y_cursor + 12), mvp_title, font=f_bold, fill=(255, 215, 70))
-        draw.text((44, y_cursor + 44), mvp_line[:62], font=f_sub, fill=(242, 246, 255))
+        motm_id = match.motm_id or match.winner_id or 0
+        motm_name = match.motm_username or match.winner_username or "MVP"
+        _draw_avatar_circle(img, draw, 62, y_cursor + 42, 22, motm_name, avatars.get(motm_id))
+        draw.text((98, y_cursor + 12), mvp_title, font=f_bold, fill=(255, 215, 70))
+        draw.text((98, y_cursor + 44), mvp_line[:56], font=f_sub, fill=(242, 246, 255))
 
         return _to_jpeg_bytes(img)
 
@@ -564,18 +585,26 @@ class ScoreboardImageGenerator:
         f_lbl = _load_font(14, bold=True)
         f_sub = _load_font(16, bold=False)
 
-        draw.rounded_rectangle([14, 14, W - 14, H - 14], radius=20, outline=(235, 168, 28), width=3)
-        draw.rectangle([16, 16, W - 16, 68], fill=(20, 32, 62))
-        draw.text((32, 32), "JPL CRICKET • CAREER CARD", font=f_brand, fill=(235, 168, 28))
-
         runs = stats.get("total_runs", 0)
         wins = stats.get("matches_won", 0)
-        tier = "LEGEND" if runs >= 500 or wins >= 20 else ("ELITE" if runs >= 150 or wins >= 8 else ("PRO" if runs >= 40 or wins >= 2 else "ROOKIE"))
-        draw.rounded_rectangle([W - 135, 26, W - 28, 56], radius=8, fill=(235, 168, 28))
-        _draw_text(draw, (W - 81, 41), tier, font=f_lbl, fill=(15, 20, 35), anchor="mm")
+        if runs >= 500 or wins >= 20:
+            tier, frame_col = "LEGEND", (245, 195, 55)
+        elif runs >= 150 or wins >= 8:
+            tier, frame_col = "ELITE", (168, 98, 245)
+        elif runs >= 40 or wins >= 2:
+            tier, frame_col = "PRO", (48, 198, 132)
+        else:
+            tier, frame_col = "ROOKIE", (115, 132, 165)
+
+        draw.rounded_rectangle([14, 14, W - 14, H - 14], radius=20, outline=frame_col, width=4)
+        draw.rectangle([16, 16, W - 16, 68], fill=(20, 32, 62))
+        draw.text((32, 32), "JPL CRICKET • CAREER CARD", font=f_brand, fill=frame_col)
+
+        draw.rounded_rectangle([W - 135, 26, W - 28, 56], radius=8, fill=frame_col)
+        _draw_text(draw, (W - 81, 41), f"★ {tier} ★" if tier == "LEGEND" else tier, font=f_lbl, fill=(15, 20, 35), anchor="mm")
 
         clean = _clean_name(username, 20)
-        _draw_avatar_circle(img, draw, W // 2, 152, 56, clean, avatar_bytes)
+        _draw_avatar_circle(img, draw, W // 2, 152, 56, clean, avatar_bytes, ring_color=frame_col)
         _draw_text(draw, (W // 2, 232), clean.upper(), font=f_name, fill=(255, 255, 255), anchor="mm")
         _draw_text(draw, (W // 2, 262), f"MATCHES: {stats.get('matches_played', 0)}  •  WIN RATE: {stats.get('win_percentage', 0.0)}%", font=f_sub, fill=(180, 200, 235), anchor="mm")
 
@@ -681,4 +710,40 @@ class ScoreboardImageGenerator:
             draw.text((44, ry + 11), f"#{idx + 1}   {uname}", font=f_row, fill=col if idx < 3 else (235, 242, 252))
             _draw_text(draw, (W - 44, ry + 11), value_fn(item), font=f_val, fill=(110, 240, 180), anchor="ra")
 
+        return _to_jpeg_bytes(img)
+
+    @staticmethod
+    def render_toss_card(
+        winner_name: str,
+        loser_name: str,
+        outcome: str,
+        choice: str,
+        winner_avatar: Optional[bytes] = None,
+        loser_avatar: Optional[bytes] = None,
+    ) -> bytes:
+        """Generates a clean 800x280 Coin Toss Decision graphic."""
+        W, H = 800, 280
+        img = _draw_gradient_bg(W, H)
+        draw = ImageDraw.Draw(img)
+        f_brand = _load_font(17, bold=True)
+        f_sub = _load_font(17, bold=False)
+
+        draw.rounded_rectangle([14, 14, W - 14, H - 14], radius=16, outline=(235, 168, 28), width=3)
+        draw.rectangle([16, 16, W - 16, 58], fill=(20, 32, 62))
+        _draw_text(draw, (W // 2, 37), f"🪙  COIN TOSS • LANDED ON {outcome.upper()}  🪙", font=f_brand, fill=(255, 215, 70), anchor="mm")
+
+        w_clean = _clean_name(winner_name, 16)
+        l_clean = _clean_name(loser_name or "Opponent", 16)
+        _draw_avatar_circle(img, draw, 148, 142, 40, w_clean, winner_avatar, ring_color=(245, 195, 55))
+        _draw_text(draw, (148, 204), f"🏆 {w_clean}", font=f_sub, fill=(255, 225, 120), anchor="mm")
+
+        draw.ellipse([W // 2 - 42, 98, W // 2 + 42, 182], fill=(235, 168, 28), outline=(255, 230, 120), width=3)
+        _draw_text(draw, (W // 2, 140), outcome.upper()[:5], font=f_brand, fill=(15, 20, 35), anchor="mm")
+
+        _draw_avatar_circle(img, draw, W - 148, 142, 40, l_clean, loser_avatar, ring_color=(90, 115, 160))
+        _draw_text(draw, (W - 148, 204), l_clean, font=f_sub, fill=(190, 205, 235), anchor="mm")
+
+        action = "BAT FIRST" if choice == "bat" else "BOWL FIRST"
+        draw.rounded_rectangle([180, 224, W - 180, 260], radius=8, fill=(24, 68, 48), outline=(54, 196, 120), width=1)
+        _draw_text(draw, (W // 2, 242), f"{w_clean.upper()} ELECTED TO {action}", font=f_brand, fill=(255, 255, 255), anchor="mm")
         return _to_jpeg_bytes(img)

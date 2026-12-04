@@ -598,6 +598,7 @@ async def on_toss_call(callback: CallbackQuery):
         toss["winner_id"] = toss["caller_id"]
         toss["winner_name"] = toss["caller_name"]
         toss["winner_team"] = toss.get("caller_team")
+    toss["outcome"] = outcome
 
     await callback.answer(f"It's {outcome.upper()}!")
 
@@ -688,11 +689,35 @@ async def on_toss_pick(callback: CallbackQuery):
         extra = ""
 
     winner_tag = format_user_tag(toss["winner_id"], toss["winner_name"]) if toss["winner_id"] else f"<b>{toss['winner_name']}</b>"
-    await callback.message.edit_text(
+    decision_text = (
         f"🪙 <b>TOSS DECISION!</b>\n\n"
-        f"🏆 {winner_tag} won the toss and elected to <b>{action_str}</b>!{extra}",
-        parse_mode="HTML"
+        f"🏆 {winner_tag} won the toss and elected to <b>{action_str}</b>!{extra}"
     )
+    await callback.message.edit_text(decision_text, parse_mode="HTML")
+
+    try:
+        from game_engine.scoreboard_image import ScoreboardImageGenerator
+        from bot.services.media_service import MediaService
+        loser_id = toss["opp_id"] if toss["winner_id"] == toss["caller_id"] else toss["caller_id"]
+        loser_name = toss["opp_name"] if toss["winner_name"] == toss["caller_name"] else toss["caller_name"]
+        w_av, l_av = await asyncio.gather(
+            MediaService.get_user_avatar_bytes(getattr(callback, "bot", None), toss.get("winner_id") or 0),
+            MediaService.get_user_avatar_bytes(getattr(callback, "bot", None), loser_id or 0),
+        )
+        toss_bytes = await asyncio.to_thread(
+            ScoreboardImageGenerator.render_toss_card,
+            toss["winner_name"],
+            loser_name or "Opponent",
+            toss.get("outcome", "heads"),
+            choice,
+            w_av,
+            l_av,
+        )
+        bot_obj = getattr(callback, "bot", None)
+        if bot_obj is not None:
+            await MediaService.send_generated_image(bot_obj, toss["chat_id"], toss_bytes, "toss_result.jpg", decision_text)
+    except Exception:
+        pass
 
 @router.message(Command("challenge_bot"))
 async def cmd_challenge_bot(message: Message, bot: Bot):
@@ -878,17 +903,16 @@ async def _build_stats_text(user_id: int) -> str:
     return (
         f"📊 <b>ALL-ROUNDER CAREER STATS</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🏏 Player: {tag}\n\n"
-        f"⚔️ <b>Record:</b> {stats['matches_played']} Matches "
-        f"(✅ {stats['matches_won']} | ❌ {stats['matches_lost']} | 🤝 {stats['matches_drawn']} • Win {stats['win_percentage']}%)\n"
-        f"🏏 <b>Batting:</b> {stats['total_runs']} Runs ({stats['balls_faced']}b) | HS <b>{stats['highest_score']}</b> | "
-        f"Avg <b>{stats['batting_average']}</b> | SR <b>{stats['strike_rate']}</b>\n"
-        f"💥 <b>Boundaries & Milestones:</b> 4s: <b>{stats['fours']}</b> | 6s: <b>{stats['sixes']}</b> | "
-        f"50s: <b>{stats['fifties']}</b> | 100s: <b>{stats['hundreds']}</b>\n"
-        f"🎯 <b>Bowling:</b> <b>{stats['wickets_taken']}</b> Wkts in {overs_bowled} Ov "
-        f"({stats['runs_conceded']} Runs | Econ <b>{stats['economy_rate']}</b>)\n"
-        f"🌟 <b>Awards:</b> MOTM <b>{stats['motm_awards']}</b> | Best Streak <b>{stats['highest_streak']}</b> | "
-        f"🏆 Cups <b>{stats['tournament_victories']}</b>\n"
+        f"🏏 Player: {tag}\n"
+        f"<pre>"
+        f"Matches : {stats['matches_played']} (W {stats['matches_won']} / L {stats['matches_lost']} / T {stats['matches_drawn']})\n"
+        f"Win %   : {stats['win_percentage']}%  | Streak: {stats['highest_streak']}\n"
+        f"Runs    : {stats['total_runs']} ({stats['balls_faced']}b) | HS: {stats['highest_score']}\n"
+        f"Avg / SR: {stats['batting_average']} / {stats['strike_rate']}\n"
+        f"4s / 6s : {stats['fours']} / {stats['sixes']} | 50s/100s: {stats['fifties']}/{stats['hundreds']}\n"
+        f"Bowling : {stats['wickets_taken']}W in {overs_bowled} Ov | Econ: {stats['economy_rate']}\n"
+        f"Awards  : MOTM {stats['motm_awards']} | Cups: {stats['tournament_victories']}"
+        f"</pre>\n"
         f"🎖️ <b>Badges:</b> {badge_line}"
     )
 
@@ -913,13 +937,13 @@ async def _build_history_text(user_id: int) -> str:
 async def cmd_profile(message: Message):
     target_id = await _resolve_stats_target_user_id(message)
     text = await _build_profile_text(target_id)
-    await message.answer(text, reply_markup=get_profile_keyboard(), parse_mode="HTML")
+    await message.answer(text, reply_markup=get_profile_keyboard("profile"), parse_mode="HTML")
 
 @router.message(Command("stats"))
 async def cmd_stats(message: Message):
     target_id = await _resolve_stats_target_user_id(message)
     text = await _build_stats_text(target_id)
-    await message.answer(text, reply_markup=get_profile_keyboard(), parse_mode="HTML")
+    await message.answer(text, reply_markup=get_profile_keyboard("stats"), parse_mode="HTML")
 
 @router.message(Command("card"))
 async def cmd_card(message: Message, bot: Bot):
@@ -948,7 +972,7 @@ async def cmd_card(message: Message, bot: Bot):
 @router.message(Command("history"))
 async def cmd_history(message: Message):
     text = await _build_history_text(message.from_user.id)
-    await message.answer(text, reply_markup=get_profile_keyboard(), parse_mode="HTML")
+    await message.answer(text, reply_markup=get_profile_keyboard("history"), parse_mode="HTML")
 
 @router.message(Command("leaderboard"))
 async def cmd_leaderboard(message: Message):
@@ -964,7 +988,7 @@ async def cmd_leaderboard(message: Message):
             tag = format_user_tag(p["user_id"], p["username"])
             text += f"{idx}. {tag} – {p['matches_won']} Wins ({p['total_runs']} Runs)\n"
 
-    await message.answer(text, reply_markup=get_leaderboard_keyboard(), parse_mode="HTML")
+    await message.answer(text, reply_markup=get_leaderboard_keyboard("wins"), parse_mode="HTML")
 
 @router.callback_query(F.data.startswith("lb:"))
 async def on_leaderboard_category(callback: CallbackQuery):
@@ -1015,7 +1039,7 @@ async def on_leaderboard_category(callback: CallbackQuery):
         for idx, item in enumerate(items, 1):
             text += line_fn(item, idx)
 
-    await _show_or_edit(callback, text, reply_markup=get_leaderboard_keyboard())
+    await _show_or_edit(callback, text, reply_markup=get_leaderboard_keyboard(cat))
     await callback.answer()
 
 @router.callback_query(F.data.startswith("lb_img:"))
@@ -1070,18 +1094,42 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
         return
 
     if action == "profile":
-        await _show_or_edit(callback, await _build_profile_text(user.id), reply_markup=get_profile_keyboard())
+        await _show_or_edit(callback, await _build_profile_text(user.id), reply_markup=get_profile_keyboard("profile"))
         await callback.answer()
         return
 
     if action == "stats":
-        await _show_or_edit(callback, await _build_stats_text(user.id), reply_markup=get_profile_keyboard())
+        await _show_or_edit(callback, await _build_stats_text(user.id), reply_markup=get_profile_keyboard("stats"))
         await callback.answer()
         return
 
     if action == "history":
-        await _show_or_edit(callback, await _build_history_text(user.id), reply_markup=get_profile_keyboard())
+        await _show_or_edit(callback, await _build_history_text(user.id), reply_markup=get_profile_keyboard("history"))
         await callback.answer()
+        return
+
+    if action == "card":
+        from game_engine.scoreboard_image import ScoreboardImageGenerator
+        from bot.services.media_service import MediaService
+        await StatsService.get_or_create_user(user.id, user.username, user.full_name or user.first_name or "")
+        stats = StatsService._ensure_stats_fields(dict(await db.get("statistics", str(user.id), {})))
+        av = await MediaService.get_user_avatar_bytes(bot, user.id)
+        card_bytes = await asyncio.to_thread(ScoreboardImageGenerator.render_player_card, user.id, username, stats, av)
+        caption = f"🃏 <b>CAREER CARD • {format_user_tag(user.id, username)}</b>"
+        await MediaService.send_generated_image(bot, chat.id, card_bytes, f"card_{user.id}.jpg", caption, reply_markup=get_profile_keyboard("card"))
+        await callback.answer()
+        return
+
+    if action == "toss":
+        await callback.answer("Launching Coin Toss!")
+        fake_msg = type("TossProxy", (), {
+            "from_user": user,
+            "chat": chat,
+            "text": "/toss",
+            "reply_to_message": None,
+            "answer": callback.message.answer,
+        })()
+        await cmd_toss(fake_msg)
         return
 
     if action == "about":

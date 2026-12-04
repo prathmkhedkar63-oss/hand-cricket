@@ -623,6 +623,21 @@ async def test_broadcast_image_cards_avatar_cache_and_cleanup():
         MediaService._avatar_cache[uid] = (0.0, av_bytes)
         assert MediaService.prune_caches(force_gc=True) >= 1
         assert uid not in MediaService._avatar_cache
+
+        # 5. Toss card, Legend-tier card, active tab keyboards, and Group Toss button
+        from bot.keyboards.game_keyboards import get_leaderboard_keyboard, get_group_start_keyboard
+        toss_jpg = ScoreboardImageGenerator.render_toss_card("Alpha", "Bravo", "heads", "bat", av_bytes, None)
+        legend_jpg = ScoreboardImageGenerator.render_player_card(uid, "LegendHero", {"total_runs": 620, "matches_won": 22}, av_bytes)
+        assert toss_jpg.startswith(b"\xff\xd8\xff")
+        assert legend_jpg.startswith(b"\xff\xd8\xff")
+
+        lb_kb = get_leaderboard_keyboard("wickets")
+        flat_lb = [b for row in lb_kb.inline_keyboard for b in row]
+        assert any("• 🎯 Wickets •" == b.text for b in flat_lb)
+        assert any(b.callback_data == "lb_img:wickets" for b in flat_lb)
+
+        grp_kb = get_group_start_keyboard()
+        assert any(b.callback_data == "hub:toss" for row in grp_kb.inline_keyboard for b in row)
     finally:
         for tbl in ("users", "statistics"):
             tbl_data = await db.load(tbl)

@@ -109,13 +109,13 @@ class ScoreboardFormatter:
         text = (
             f"{title}\n\n"
             f"⚔️ <b>{t1_label} VS {t2_label}</b> ({match.round_name})\n"
-            f"➖➖➖➖➖➖➖➖➖➖\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🥇 <b>{match.team1_name.upper() + ' • ' if match.team1_name else ''}FIRST INNINGS</b>\n"
             f"{f_text}\n"
-            f"➖➖➖➖➖➖➖➖➖➖\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🥈 <b>{match.team2_name.upper() + ' • ' if match.team2_name else ''}SECOND INNINGS</b>\n"
             f"{s_text}\n"
-            f"➖➖➖➖➖➖➖➖➖➖\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🎯 <b>TARGET:</b> {target_str}\n"
         )
 
@@ -252,10 +252,10 @@ class ScoreboardFormatter:
         return (
             f"📋 <b>JPL CRICKET BOT • MATCH SUMMARY</b>\n\n"
             f"⚔️ <b>{t1_head}</b> VS <b>{t2_head}</b>\n"
-            f"➖➖➖➖➖➖➖➖➖➖\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
             f"{_inn_line(match.first_innings, '1st Innings')}\n\n"
             f"{_inn_line(match.second_innings, '2nd Innings')}\n"
-            f"➖➖➖➖➖➖➖➖➖➖\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🏆 <b>Winner:</b> <b>{winner_clean}</b>\n"
             f"📝 {res_clean}\n"
             f"🏅 <b>Man of the Match:</b> <b>{motm}</b>"

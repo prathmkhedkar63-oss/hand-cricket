@@ -661,7 +661,14 @@ class GameService:
                         from game_engine.scoreboard_image import ScoreboardImageGenerator
                         inn_obj = match.first_innings if ball.innings_num == 1 else match.second_innings
                         if inn_obj:
-                            over_bytes = await asyncio.to_thread(ScoreboardImageGenerator.render_over_card, match, inn_obj)
+                            bat_av = await MediaService.get_user_avatar_bytes(bot, inn_obj.batsman_id)
+                            over_bytes = await asyncio.to_thread(
+                                ScoreboardImageGenerator.render_over_card,
+                                match,
+                                inn_obj,
+                                None,
+                                {inn_obj.batsman_id: bat_av},
+                            )
                             new_sb = await MediaService.send_generated_image(
                                 bot, match.group_chat_id, over_bytes, "over_summary.jpg", sb_text
                             )

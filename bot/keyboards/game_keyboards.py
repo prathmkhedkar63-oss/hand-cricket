@@ -19,10 +19,11 @@ def get_group_start_keyboard() -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(text="🤖 Challenge Bot", callback_data="hub:challenge_bot"),
-            InlineKeyboardButton(text="📖 Rule Book", callback_data="rules:basics")
+            InlineKeyboardButton(text="🪙 Coin Toss", callback_data="hub:toss")
         ],
         [
             InlineKeyboardButton(text="🏅 Leaderboard", callback_data="lb:wins"),
+            InlineKeyboardButton(text="📖 Rule Book", callback_data="rules:basics"),
             InlineKeyboardButton(text="❌ Close", callback_data="menu:cancel")
         ]
     ])
@@ -66,35 +67,43 @@ def get_rulebook_keyboard(active_page: str = "basics") -> InlineKeyboardMarkup:
         ]
     ])
 
-def get_profile_keyboard() -> InlineKeyboardMarkup:
+def get_profile_keyboard(active_tab: str = "") -> InlineKeyboardMarkup:
+    def _lbl(key: str, text: str) -> str:
+        return f"• {text} •" if active_tab == key else text
+
     return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="👤 Profile", callback_data="hub:profile"),
-            InlineKeyboardButton(text="📈 Stats", callback_data="hub:stats"),
-            InlineKeyboardButton(text="📜 History", callback_data="hub:history")
+            InlineKeyboardButton(text=_lbl("profile", "👤 Profile"), callback_data="hub:profile"),
+            InlineKeyboardButton(text=_lbl("stats", "📈 Stats"), callback_data="hub:stats"),
+            InlineKeyboardButton(text=_lbl("history", "📜 History"), callback_data="hub:history")
         ],
         [
+            InlineKeyboardButton(text="🃏 My Card", callback_data="hub:card"),
             InlineKeyboardButton(text="🏅 Leaderboard", callback_data="lb:wins"),
             InlineKeyboardButton(text="⬅️ Main Menu", callback_data="hub:main")
         ]
     ])
 
-def get_leaderboard_keyboard() -> InlineKeyboardMarkup:
+def get_leaderboard_keyboard(active_cat: str = "") -> InlineKeyboardMarkup:
+    def _lbl(key: str, text: str) -> str:
+        return f"• {text} •" if active_cat == key else text
+
+    podium_cat = active_cat or "wins"
     return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="🏆 Wins", callback_data="lb:wins"),
-            InlineKeyboardButton(text="🏏 Runs", callback_data="lb:runs"),
-            InlineKeyboardButton(text="🌟 High Score", callback_data="lb:high")
+            InlineKeyboardButton(text=_lbl("wins", "🏆 Wins"), callback_data="lb:wins"),
+            InlineKeyboardButton(text=_lbl("runs", "🏏 Runs"), callback_data="lb:runs"),
+            InlineKeyboardButton(text=_lbl("high", "🌟 High Score"), callback_data="lb:high")
         ],
         [
-            InlineKeyboardButton(text="🎯 Wickets", callback_data="lb:wickets"),
-            InlineKeyboardButton(text="💥 Sixes", callback_data="lb:sixes"),
-            InlineKeyboardButton(text="🏅 MOTM", callback_data="lb:motm")
+            InlineKeyboardButton(text=_lbl("wickets", "🎯 Wickets"), callback_data="lb:wickets"),
+            InlineKeyboardButton(text=_lbl("sixes", "💥 Sixes"), callback_data="lb:sixes"),
+            InlineKeyboardButton(text=_lbl("motm", "🏅 MOTM"), callback_data="lb:motm")
         ],
         [
-            InlineKeyboardButton(text="🔥 Win %", callback_data="lb:winpct"),
-            InlineKeyboardButton(text="⚡ Streak", callback_data="lb:streak"),
-            InlineKeyboardButton(text="🖼️ Visual Podium", callback_data="lb_img:wins")
+            InlineKeyboardButton(text=_lbl("winpct", "🔥 Win %"), callback_data="lb:winpct"),
+            InlineKeyboardButton(text=_lbl("streak", "⚡ Streak"), callback_data="lb:streak"),
+            InlineKeyboardButton(text="🖼️ Visual Podium", callback_data=f"lb_img:{podium_cat}")
         ],
         [
             InlineKeyboardButton(text="⬅️ Main Menu", callback_data="hub:main")
@@ -104,9 +113,9 @@ def get_leaderboard_keyboard() -> InlineKeyboardMarkup:
 def get_match_end_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="🤖 Play vs Bot", callback_data="hub:challenge_bot"),
+            InlineKeyboardButton(text="🃏 My Card", callback_data="hub:card"),
             InlineKeyboardButton(text="🏅 Leaderboard", callback_data="lb:wins"),
-            InlineKeyboardButton(text="📖 Rule Book", callback_data="rules:basics")
+            InlineKeyboardButton(text="🤖 Play vs Bot", callback_data="hub:challenge_bot")
         ]
     ])
 
