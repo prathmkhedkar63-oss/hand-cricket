@@ -32,6 +32,8 @@ class GameService:
     _bot_last_shot: Dict[str, int] = {}
     # Last temporary turn-prompt message ID in group chat so we auto-clean prompt spam
     _last_prompt_msg_id: Dict[str, int] = {}
+    # Transient timer reminders ("15s left") & typo hints auto-deleted when turns resolve
+    _transient_msgs: Dict[str, List[Tuple[int, int]]] = {}
     TURN_TIMEOUT_SECONDS: int = 60
     POSITIVE_REACTIONS: List[str] = ["🔥", "⚡", "👏", "👍", "🎉", "💯", "🤩"]
 
@@ -72,7 +74,29 @@ class GameService:
         cls._bot_human_bowl_history.pop(match_id, None)
         cls._bot_last_shot.pop(match_id, None)
         cls._last_prompt_msg_id.pop(match_id, None)
+        cls._transient_msgs.pop(match_id, None)
         MediaService.prune_caches()
+
+    @classmethod
+    def track_transient(cls, match_id: str, chat_id: Optional[int], msg: Any) -> None:
+        """Records temporary reminders or typo hints so they auto-delete once the turn settles."""
+        mid = getattr(msg, "message_id", None)
+        if chat_id and isinstance(mid, int):
+            bucket = cls._transient_msgs.setdefault(match_id, [])
+            bucket.append((chat_id, mid))
+            if len(bucket) > 12:
+                del bucket[:-12]
+
+    @classmethod
+    async def cleanup_transients(cls, match_id: str, bot: Optional[Bot]) -> None:
+        items = cls._transient_msgs.pop(match_id, [])
+        if not bot or not items:
+            return
+        for cid, mid in items:
+            try:
+                await bot.delete_message(chat_id=cid, message_id=mid)
+            except Exception:
+                pass
 
     @classmethod
     async def _delete_last_prompt(cls, match_id: str, chat_id: Optional[int], bot: Bot):
@@ -161,31 +185,34 @@ class GameService:
                     tag = format_user_tag(match_mid.current_bowler_id, match_mid.current_bowler_username)
                     if match_mid.current_bowler_id != BotPsychologyEngine.BOT_USER_ID:
                         try:
-                            await bot.send_message(
+                            dm_rem = await bot.send_message(
                                 chat_id=match_mid.current_bowler_id,
                                 text=f"⏳ <b>15s left</b> to type your bowling number (<b>{match_mid.min_number}–{match_mid.max_number}</b>)!",
                                 parse_mode="HTML"
                             )
+                            cls.track_transient(match_id, match_mid.current_bowler_id, dm_rem)
                         except Exception:
                             pass
                         if match_mid.group_chat_id and match_mid.group_chat_id != match_mid.current_bowler_id:
                             try:
-                                await bot.send_message(
+                                grp_rem = await bot.send_message(
                                     chat_id=match_mid.group_chat_id,
                                     text=f"⏳ {tag} — <b>15s left</b> to bowl in DM!",
                                     parse_mode="HTML"
                                 )
+                                cls.track_transient(match_id, match_mid.group_chat_id, grp_rem)
                             except Exception:
                                 pass
                 else:
                     tag = format_user_tag(match_mid.current_batsman_id, match_mid.current_batsman_username)
                     if match_mid.group_chat_id and match_mid.current_batsman_id != BotPsychologyEngine.BOT_USER_ID:
                         try:
-                            await bot.send_message(
+                            bat_rem = await bot.send_message(
                                 chat_id=match_mid.group_chat_id,
                                 text=f"⏳ {tag} — <b>15s left</b> to bat!",
                                 parse_mode="HTML"
                             )
+                            cls.track_transient(match_id, match_mid.group_chat_id, bat_rem)
                         except Exception:
                             pass
                 await asyncio.sleep(15)
@@ -210,6 +237,7 @@ class GameService:
             if not res.get("applied"):
                 return
 
+            await cls.cleanup_transients(match_id, bot)
             await cls.save_match(match)
 
             offender_id = res["offender_id"]
@@ -283,7 +311,7 @@ class GameService:
                     f"🏏 Bat: {bat_tag} • 🎯 Bowl: {bowl_tag}"
                 )
                 try:
-                    await bot.send_message(chat_id=match.group_chat_id, text=break_text, parse_mode="HTML")
+                    await MediaService.send_video_or_animation(bot, match.group_chat_id, "batters_enter", break_text)
                 except Exception:
                     pass
 
@@ -477,11 +505,12 @@ class GameService:
             bot_uname = cls._get_bot_username(bot)
             bowl_tag = format_user_tag(bowler_id, match.current_bowler_username)
             try:
-                p_msg = await bot.send_message(
+                p_msg = await MediaService.send_video_or_animation(
+                    bot=bot,
                     chat_id=match.group_chat_id,
-                    text=f"🎯 {bowl_tag}, bowl in DM (<b>{match.min_number}–{match.max_number}</b>) • ⏱️ 60s",
+                    video_key="bowler_turn",
+                    caption=f"🎯 {bowl_tag}, bowl in DM (<b>{match.min_number}–{match.max_number}</b>) • ⏱️ 60s",
                     reply_markup=get_go_to_dm_keyboard(bot_uname),
-                    parse_mode="HTML"
                 )
                 if p_msg and isinstance(getattr(p_msg, "message_id", None), int):
                     cls._last_prompt_msg_id[match.match_id] = p_msg.message_id
@@ -545,6 +574,7 @@ class GameService:
             cls._bot_human_bowl_history.setdefault(match_id, []).append(number)
 
         cls.cancel_turn_timer(match_id)
+        await cls.cleanup_transients(match_id, bot)
         await cls.save_match(match, flush_disk=False)
 
         # Notify group/DM that bowler bowled, prompt the batsman & start batsman timer
@@ -565,6 +595,8 @@ class GameService:
         prev_bowl_id = match.current_bowler_id
         prev_bowl_uname = match.current_bowler_username
         prev_completed_overs = match.solo_completed_overs
+        inn_before = match.second_innings if match.current_innings == 2 else match.first_innings
+        prev_part = inn_before.partnership_runs if inn_before else 0
 
         success, msg, ball = GameEngine.record_batsman_choice(match, batsman_id, number)
         if not success:
@@ -576,6 +608,7 @@ class GameService:
             cls._bot_human_bat_history.setdefault(match_id, []).append(number)
 
         cls.cancel_turn_timer(match_id)
+        await cls.cleanup_transients(match_id, bot)
 
         # Buffer ball in memory; flush to disk at over end, innings break, or match completion
         cls._pending_balls.append(ball.model_dump())
@@ -608,10 +641,19 @@ class GameService:
             await cls._delete_last_prompt(match.match_id, match.group_chat_id, bot)
             ball_text = ScoreboardFormatter.format_ball_result(ball, match, recent_runs=recent)
             prev_runs = ball.current_score - (0 if ball.is_wicket else ball.runs_scored)
+            inn_after = match.second_innings if ball.innings_num == 2 else match.first_innings
+            new_part = inn_after.partnership_runs if inn_after else 0
+            part_balls = inn_after.partnership_balls if inn_after else 0
+            hit_hundred = (not ball.is_wicket) and (prev_runs < 100 <= ball.current_score)
+            hit_fifty = (not ball.is_wicket) and (prev_runs < 50 <= ball.current_score)
+            stand_milestone = next(
+                (m for m in (25, 50, 75, 100, 150, 200) if not ball.is_wicket and prev_part < m <= new_part),
+                None,
+            )
             try:
                 if ball.is_wicket:
                     await MediaService.send_video_or_animation(bot, match.group_chat_id, "out", ball_text)
-                elif prev_runs < 100 <= ball.current_score:
+                elif hit_hundred:
                     await MediaService.send_video_or_animation(bot, match.group_chat_id, "100", ball_text)
                     try:
                         from game_engine.scoreboard_image import ScoreboardImageGenerator
@@ -623,7 +665,7 @@ class GameService:
                         await MediaService.send_generated_image(bot, match.group_chat_id, ms_bytes, "milestone_100.jpg", f"👑 <b>CENTURY!</b> {ball.batsman_username.lstrip('@')} reaches <b>{ball.current_score}*</b>!")
                     except Exception:
                         pass
-                elif prev_runs < 50 <= ball.current_score:
+                elif hit_fifty:
                     await MediaService.send_video_or_animation(bot, match.group_chat_id, "50", ball_text)
                     try:
                         from game_engine.scoreboard_image import ScoreboardImageGenerator
@@ -637,6 +679,8 @@ class GameService:
                         pass
                 elif ball.runs_scored == 6:
                     await MediaService.send_video_or_animation(bot, match.group_chat_id, "6", ball_text)
+                elif ball.runs_scored == 5:
+                    await MediaService.send_video_or_animation(bot, match.group_chat_id, "5", ball_text)
                 elif ball.runs_scored == 4:
                     await MediaService.send_video_or_animation(bot, match.group_chat_id, "4", ball_text)
                 elif ball.runs_scored == 3:
@@ -649,6 +693,15 @@ class GameService:
                     await MediaService.send_video_or_animation(bot, match.group_chat_id, "dot", ball_text)
                 else:
                     await bot.send_message(chat_id=match.group_chat_id, text=ball_text, parse_mode="HTML")
+
+                if stand_milestone and not is_match_end and not (hit_hundred or hit_fifty):
+                    bat_tag = format_user_tag(ball.batsman_id, ball.batsman_username)
+                    await MediaService.send_video_or_animation(
+                        bot,
+                        match.group_chat_id,
+                        "partnership",
+                        f"🤝 <b>{stand_milestone}-RUN PARTNERSHIP!</b>\n🏏 {bat_tag} powers the unbroken stand to <b>{new_part}*</b> ({part_balls}b)!",
+                    )
             except Exception as e:
                 logger.error(f"Failed to announce ball result: {e}")
 
@@ -794,7 +847,7 @@ class GameService:
             )
             if match.group_chat_id:
                 try:
-                    await bot.send_message(chat_id=match.group_chat_id, text=break_text, parse_mode="HTML")
+                    await MediaService.send_video_or_animation(bot, match.group_chat_id, "batters_enter", break_text)
                 except Exception:
                     pass
 

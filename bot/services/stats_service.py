@@ -2,7 +2,7 @@ import asyncio
 import time
 import html
 import logging
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from database.json_manager import db
 from game_engine.models import MatchState, MatchStatus
 
@@ -91,7 +91,50 @@ class StatsService:
         "unstoppable": "⚡ Streak Master (3+ Wins)",
         "motm_star": "🌟 Match MVP (3+ MOTM)",
         "cup_winner": "🏆 Cup Champion",
+        "clutch_finisher": "🧊 Clutch Finisher",
+        "chase_master": "🏹 Chase Master (40+)",
+        "maiden_master": "🛡️ Maiden Master",
     }
+
+    @staticmethod
+    def get_elo_tier(elo: int) -> Tuple[str, str]:
+        """Returns (plain_tier_name, decorated_emoji_tier_label) for an ELO score."""
+        if elo >= 1600:
+            return "Grandmaster", "👑 Grandmaster"
+        if elo >= 1400:
+            return "Diamond", "💎 Diamond"
+        if elo >= 1200:
+            return "Gold", "🥇 Gold"
+        if elo >= 1050:
+            return "Silver", "🥈 Silver"
+        return "Bronze", "🥉 Bronze"
+
+    @staticmethod
+    def _count_maiden_overs(recent_balls: List[str]) -> int:
+        maidens = 0
+        for i in range(0, len(recent_balls) - 5, 6):
+            over_chunk = recent_balls[i:i + 6]
+            if all((not str(b).isdigit() or int(b) == 0) for b in over_chunk):
+                maidens += 1
+        return maidens
+
+    @staticmethod
+    def _apply_elo_pair(
+        player_a: Optional[Dict[str, Any]],
+        player_b: Optional[Dict[str, Any]],
+        outcome_a: float,
+        k_factor: int = 32,
+        virtual_b_elo: int = 1100,
+    ) -> None:
+        """Applies standard ELO update cleanly, clamping above 600."""
+        ra = int(player_a.get("elo", 1000)) if player_a else virtual_b_elo
+        rb = int(player_b.get("elo", 1000)) if player_b else virtual_b_elo
+        exp_a = 1.0 / (1.0 + 10.0 ** ((rb - ra) / 400.0))
+        delta = round(k_factor * (outcome_a - exp_a))
+        if player_a is not None:
+            player_a["elo"] = max(600, ra + delta)
+        if player_b is not None:
+            player_b["elo"] = max(600, rb - delta)
 
     @staticmethod
     def _create_empty_stats(user_id: int, username: str, registered_at: float) -> Dict[str, Any]:
@@ -99,6 +142,7 @@ class StatsService:
             "user_id": user_id,
             "username": username,
             "registered_at": registered_at,
+            "elo": 1000,
             "matches_played": 0,
             "matches_won": 0,
             "matches_lost": 0,
@@ -124,6 +168,9 @@ class StatsService:
             "tournament_participations": 0,
             "tournament_victories": 0,
             "motm_awards": 0,
+            "clutch_wins": 0,
+            "big_chases": 0,
+            "maiden_overs": 0,
             "badges": [],
             "weekly_wins": 0,
             "monthly_wins": 0,
@@ -132,7 +179,8 @@ class StatsService:
 
     @staticmethod
     def _ensure_stats_fields(rec: Dict[str, Any]) -> Dict[str, Any]:
-        """Backfills new all-rounder/badge keys on legacy player statistics records."""
+        """Backfills new all-rounder/ELO/badge keys on legacy player statistics records."""
+        rec.setdefault("elo", 1000)
         int_defaults = (
             "matches_played", "matches_won", "matches_lost", "matches_drawn",
             "total_runs", "highest_score", "total_dismissals",
@@ -140,6 +188,7 @@ class StatsService:
             "wickets_taken", "balls_bowled", "runs_conceded",
             "current_streak", "highest_streak",
             "tournament_participations", "tournament_victories", "motm_awards",
+            "clutch_wins", "big_chases", "maiden_overs",
             "weekly_wins", "monthly_wins",
         )
         for k in int_defaults:
@@ -176,6 +225,9 @@ class StatsService:
             ("unstoppable", rec["highest_streak"] >= 3),
             ("motm_star", rec["motm_awards"] >= 3),
             ("cup_winner", rec["tournament_victories"] >= 1),
+            ("clutch_finisher", rec["clutch_wins"] >= 1),
+            ("chase_master", rec["big_chases"] >= 1),
+            ("maiden_master", rec["maiden_overs"] >= 1),
         ]
         newly_unlocked: List[str] = []
         for key, condition in checks:
@@ -311,8 +363,10 @@ class StatsService:
                 bw_rec["wickets_taken"] += inn.wickets
                 bw_rec["balls_bowled"] += inn.balls
                 bw_rec["runs_conceded"] += inn.runs
+                bw_rec["maiden_overs"] += StatsService._count_maiden_overs(inn.recent_balls)
 
-        # Winner / Loser / Tie
+        # Winner / Loser / Tie + Clutch & ELO updates
+        pvp_k = 16 if (p1_is_bot or p2_is_bot) else 32
         if match.status == MatchStatus.TIED:
             if p1_stats:
                 p1_stats["matches_drawn"] += 1
@@ -320,6 +374,7 @@ class StatsService:
             if p2_stats:
                 p2_stats["matches_drawn"] += 1
                 p2_stats["current_streak"] = 0
+            StatsService._apply_elo_pair(p1_stats, p2_stats, outcome_a=0.5, k_factor=pvp_k)
         elif match.winner_id == match.player1_id:
             if p1_stats:
                 p1_stats["matches_won"] += 1
@@ -330,6 +385,7 @@ class StatsService:
             if p2_stats:
                 p2_stats["matches_lost"] += 1
                 p2_stats["current_streak"] = 0
+            StatsService._apply_elo_pair(p1_stats, p2_stats, outcome_a=1.0, k_factor=pvp_k)
         elif match.winner_id == match.player2_id:
             if p2_stats:
                 p2_stats["matches_won"] += 1
@@ -340,6 +396,18 @@ class StatsService:
             if p1_stats:
                 p1_stats["matches_lost"] += 1
                 p1_stats["current_streak"] = 0
+            StatsService._apply_elo_pair(p2_stats, p1_stats, outcome_a=1.0, k_factor=pvp_k)
+
+        win_rec = stats_by_id.get(match.winner_id) if match.winner_id else None
+        if win_rec is not None:
+            if p2_inn and match.winner_id == p2_inn.batsman_id:
+                if match.target and match.target >= 40:
+                    win_rec["big_chases"] += 1
+                if match.max_balls > 0 and (match.max_balls - p2_inn.balls) <= 2:
+                    win_rec["clutch_wins"] += 1
+            elif p1_inn and p2_inn and match.winner_id == p1_inn.batsman_id:
+                if 1 <= (p1_inn.runs - p2_inn.runs) <= 3:
+                    win_rec["clutch_wins"] += 1
 
         motm = StatsService.compute_man_of_the_match(match)
         if motm and stats_by_id.get(motm["user_id"]):
@@ -398,10 +466,31 @@ class StatsService:
         if motm and str(motm["user_id"]) in stats:
             stats[str(motm["user_id"])]["motm_awards"] = stats[str(motm["user_id"])].get("motm_awards", 0) + 1
 
+        ranked_solo = sorted(
+            match.solo_player_stats.values(),
+            key=lambda item: (-item.get("runs", 0), item.get("balls", 0), item.get("order", 0)),
+        )
+        runner_up_id = int(ranked_solo[1]["user_id"]) if len(ranked_solo) > 1 else None
+        close_solo = len(ranked_solo) > 1 and (ranked_solo[0].get("runs", 0) - ranked_solo[1].get("runs", 0)) <= 3
+
         for uid_str in match.solo_player_stats:
             if uid_str in stats:
-                StatsService._recalc_career_rates(stats[uid_str])
-                StatsService.evaluate_badges(stats[uid_str])
+                rec = stats[uid_str]
+                uid_int = int(rec.get("user_id", uid_str))
+                sp = match.solo_player_stats[uid_str]
+                if sp.get("balls_bowled", 0) >= 6 and sp.get("runs_conceded", 0) == 0:
+                    rec["maiden_overs"] += 1
+                if match.winner_id == uid_int:
+                    rec["elo"] = int(rec.get("elo", 1000)) + 24
+                    if close_solo:
+                        rec["clutch_wins"] += 1
+                elif runner_up_id == uid_int:
+                    rec["elo"] = int(rec.get("elo", 1000)) + 10
+                else:
+                    cur_elo = int(rec.get("elo", 1000))
+                    rec["elo"] = max(800, cur_elo - 6) if cur_elo > 800 else cur_elo
+                StatsService._recalc_career_rates(rec)
+                StatsService.evaluate_badges(rec)
 
         await db.save("statistics", stats)
         StatsService.schedule_leaderboard_refresh()
@@ -413,7 +502,16 @@ class StatsService:
     def schedule_leaderboard_refresh(cls) -> None:
         """Runs leaderboard recomputation in the background, coalescing rapid bursts."""
         cls._refresh_dirty = True
-        if cls._refresh_task and not cls._refresh_task.done():
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        if (
+            cls._refresh_task
+            and not cls._refresh_task.done()
+            and cls._refresh_task.get_loop() is running_loop
+        ):
             return
 
         async def _runner():
@@ -421,14 +519,12 @@ class StatsService:
                 while cls._refresh_dirty:
                     cls._refresh_dirty = False
                     await cls.refresh_leaderboards()
+            except asyncio.CancelledError:
+                pass
             except Exception as e:
                 logger.error(f"Background leaderboard refresh error: {e}")
 
-        try:
-            asyncio.get_running_loop()
-            cls._refresh_task = asyncio.create_task(_runner())
-        except RuntimeError:
-            pass
+        cls._refresh_task = running_loop.create_task(_runner())
 
     @staticmethod
     async def refresh_leaderboards():
@@ -442,6 +538,7 @@ class StatsService:
             return {
                 "user_id": s["user_id"],
                 "username": s.get("username", f"player_{s['user_id']}"),
+                "elo": s.get("elo", 1000),
                 "matches_played": s.get("matches_played", 0),
                 "matches_won": s.get("matches_won", 0),
                 "total_runs": s.get("total_runs", 0),
@@ -472,9 +569,11 @@ class StatsService:
         by_wickets = sorted(all_stats, key=lambda x: (x.get("wickets_taken", 0), -x.get("runs_conceded", 0)), reverse=True)
         by_sixes = sorted(all_stats, key=lambda x: (x.get("sixes", 0), x.get("total_runs", 0)), reverse=True)
         by_motm = sorted(all_stats, key=lambda x: (x.get("motm_awards", 0), x.get("matches_won", 0)), reverse=True)
+        by_elo = sorted(all_stats, key=lambda x: (x.get("elo", 1000), x.get("matches_won", 0)), reverse=True)
 
         leaderboard_data = {
             "global_wins": [clean_entry(s) for s in by_wins[:50]],
+            "elo_rank": [clean_entry(s) for s in by_elo[:50]],
             "highest_runs": [clean_entry(s) for s in by_runs[:50]],
             "highest_score": [clean_entry(s) for s in by_highest_score[:50]],
             "best_win_percentage": [clean_entry(s) for s in by_win_pct[:50]],

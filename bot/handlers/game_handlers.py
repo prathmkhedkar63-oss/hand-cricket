@@ -35,16 +35,18 @@ async def on_private_typed_input(message: Message, bot: Bot):
     # Validate numeric input
     if not raw.isdigit():
         role_label = "bowl" if bowl_match else "bat"
-        await message.reply(
+        err_msg = await message.reply(
             f"⚠️ Invalid input! Please type a valid number between {target_match.min_number} and {target_match.max_number} to {role_label}."
         )
+        GameService.track_transient(target_match.match_id, message.chat.id, err_msg)
         return
 
     number = int(raw)
     if number < target_match.min_number or number > target_match.max_number:
-        await message.reply(
+        err_msg = await message.reply(
             f"⚠️ Out of range! Numbers must be between {target_match.min_number} and {target_match.max_number}."
         )
+        GameService.track_transient(target_match.match_id, message.chat.id, err_msg)
         return
 
     if bowl_match:
@@ -105,10 +107,11 @@ async def on_group_typed_input(message: Message, bot: Bot):
                     and match.pending_bowler_number is None
                 ):
                     from bot.keyboards.game_keyboards import get_go_to_dm_keyboard
-                    await message.reply(
+                    nudge = await message.reply(
                         "🎯 You are bowling! Please type your number privately in Bot DM:",
                         reply_markup=get_go_to_dm_keyboard(GameService._get_bot_username(bot))
                     )
+                    GameService.track_transient(match.match_id, chat_id, nudge)
                     break
         return
 
@@ -116,16 +119,18 @@ async def on_group_typed_input(message: Message, bot: Bot):
     if not raw.isdigit():
         if " " in raw:
             return
-        await message.reply(
+        err_msg = await message.reply(
             f"⚠️ Invalid input! Type a number between {target_match.min_number} and {target_match.max_number} to play your shot."
         )
+        GameService.track_transient(target_match.match_id, chat_id, err_msg)
         return
 
     number = int(raw)
     if number < target_match.min_number or number > target_match.max_number:
-        await message.reply(
+        err_msg = await message.reply(
             f"⚠️ Out of range! Batting numbers must be between {target_match.min_number} and {target_match.max_number}."
         )
+        GameService.track_transient(target_match.match_id, chat_id, err_msg)
         return
 
     success, msg = await GameService.handle_batsman_shot(target_match.match_id, user_id, number, bot)

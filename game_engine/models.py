@@ -30,6 +30,8 @@ class InningsState(BaseModel):
     balls: int = 0
     fours: int = 0
     sixes: int = 0
+    partnership_runs: int = 0
+    partnership_balls: int = 0
     recent_balls: List[str] = Field(default_factory=list)
     is_completed: bool = False
     dismissal_reason: Optional[str] = None

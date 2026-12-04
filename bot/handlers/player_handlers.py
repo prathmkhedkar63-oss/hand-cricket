@@ -877,12 +877,15 @@ async def _build_profile_text(user_id: int) -> str:
     reg_date = datetime.fromtimestamp(user.get("registered_at", time.time())).strftime("%Y-%m-%d")
     display_name = (user.get("username") or user.get("display_name") or f"Player {user_id}").lstrip("@")
     tag = format_user_tag(user_id, display_name)
+    elo = int(stats.get("elo", 1000))
+    _, tier_label = StatsService.get_elo_tier(elo)
     badge_keys = stats.get("badges", [])
     badge_line = " • ".join(StatsService.BADGE_LABELS.get(b, b) for b in badge_keys) or "None yet"
     return (
         f"👤 <b>PLAYER PROFILE</b>\n"
         f"──────────\n"
         f"🏏 Player: {tag}\n"
+        f"🎖️ Rank: <b>{tier_label}</b> (<b>{elo}</b> ELO)\n"
         f"📅 Joined: {reg_date}\n"
         f"⚔️ Matches: <b>{stats.get('matches_played', 0)}</b> "
         f"(W: {stats.get('matches_won', 0)} | L: {stats.get('matches_lost', 0)})\n"
@@ -900,6 +903,8 @@ async def _build_stats_text(user_id: int) -> str:
     stats = StatsService._ensure_stats_fields(dict(raw))
     display_name = (stats.get("username") or f"Player {user_id}").lstrip("@")
     tag = format_user_tag(user_id, display_name)
+    elo = int(stats.get("elo", 1000))
+    plain_tier, _ = StatsService.get_elo_tier(elo)
     balls_bowled = stats.get("balls_bowled", 0)
     overs_bowled = f"{balls_bowled // 6}.{balls_bowled % 6}"
     badge_keys = stats.get("badges", [])
@@ -909,6 +914,7 @@ async def _build_stats_text(user_id: int) -> str:
         f"──────────\n"
         f"🏏 Player: {tag}\n"
         f"<pre>"
+        f"Rank    : {plain_tier} ({elo} ELO)\n"
         f"Matches : {stats['matches_played']} (W {stats['matches_won']} / L {stats['matches_lost']} / T {stats['matches_drawn']})\n"
         f"Win %   : {stats['win_percentage']}%  | Streak: {stats['highest_streak']}\n"
         f"Runs    : {stats['total_runs']} ({stats['balls_faced']}b) | HS: {stats['highest_score']}\n"
@@ -1032,6 +1038,10 @@ async def on_leaderboard_category(callback: CallbackQuery):
         title = "🔥 LEADERBOARD • WIN STREAK"
         items = lb.get("longest_streak", [])[:10]
         line_fn = lambda p, i: f"{i}. {format_user_tag(p['user_id'], p['username'])} – {p['longest_streak']} Streak\n"
+    elif cat == "elo":
+        title = "💎 LEADERBOARD • ELO RANKINGS"
+        items = lb.get("elo_rank", [])[:10]
+        line_fn = lambda p, i: f"{i}. {format_user_tag(p['user_id'], p['username'])} – {p.get('elo', 1000)} ELO ({StatsService.get_elo_tier(p.get('elo', 1000))[0]})\n"
     else:
         await callback.answer("Invalid category.")
         return
@@ -1061,6 +1071,7 @@ async def on_leaderboard_image(callback: CallbackQuery, bot: Bot):
         "wickets": ("MOST WICKETS", lb.get("most_wickets", []), lambda p: f"{p.get('wickets_taken', 0)} Wkts"),
         "sixes": ("MOST SIXES", lb.get("most_sixes", []), lambda p: f"{p.get('sixes', 0)} Sixes"),
         "motm": ("MOST MOTMs", lb.get("motm", []), lambda p: f"{p.get('motm_awards', 0)} MOTMs"),
+        "elo": ("TOP ELO RANK", lb.get("elo_rank", []), lambda p: f"{p.get('elo', 1000)} ELO"),
     }
     title, items, val_fn = cat_map.get(cat, cat_map["wins"])
     podium_bytes = await asyncio.to_thread(ScoreboardImageGenerator.render_leaderboard_podium, title, items, val_fn)

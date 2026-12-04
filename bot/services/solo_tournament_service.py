@@ -21,6 +21,7 @@ class SoloTournamentService:
     _running_countdowns: Dict[str, asyncio.Task] = {}
     _last_refresh_ts: Dict[str, float] = {}
     _pending_refresh_tasks: Dict[str, asyncio.Task] = {}
+    _transient_reminders: Dict[str, List[Tuple[int, int]]] = {}
     REFRESH_DEBOUNCE_SECONDS: float = 1.5
 
     @staticmethod
@@ -222,6 +223,7 @@ class SoloTournamentService:
         if tournament_id in cls._running_countdowns:
             cls._running_countdowns[tournament_id].cancel()
             del cls._running_countdowns[tournament_id]
+        await cls._cleanup_reminders(tournament_id, bot_instance)
 
         tournaments = await db.load("tournaments")
         t = tournaments.get(tournament_id)
@@ -313,11 +315,14 @@ class SoloTournamentService:
                                     pass
                         elif m == 10:
                             try:
-                                await bot_instance.send_message(
+                                rem_msg = await bot_instance.send_message(
                                     chat_id=group_chat_id,
                                     text=f"⏳ Starting in <b>10s</b>! Tap Register above before Solo Arena locks.",
                                     parse_mode="HTML"
                                 )
+                                rem_id = getattr(rem_msg, "message_id", None)
+                                if isinstance(rem_id, int):
+                                    cls._transient_reminders.setdefault(tournament_id, []).append((group_chat_id, rem_id))
                             except Exception as e:
                                 logger.error(f"Error sending 10s reminder: {e}")
                         break
@@ -336,7 +341,17 @@ class SoloTournamentService:
             cls._running_countdowns.pop(tournament_id, None)
 
     @classmethod
+    async def _cleanup_reminders(cls, tournament_id: str, bot_instance) -> None:
+        items = cls._transient_reminders.pop(tournament_id, [])
+        for cid, mid in items:
+            try:
+                await bot_instance.delete_message(chat_id=cid, message_id=mid)
+            except Exception:
+                pass
+
+    @classmethod
     async def _launch_solo_tournament(cls, tournament_id: str, bot_instance):
+        await cls._cleanup_reminders(tournament_id, bot_instance)
         tournaments = await db.load("tournaments")
         t = tournaments.get(tournament_id)
         if not t:

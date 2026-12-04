@@ -142,11 +142,15 @@ class GameEngine:
 
         if is_wicket:
             current_inn.wickets += 1
+            current_inn.partnership_runs = 0
+            current_inn.partnership_balls = 0
             current_inn.recent_balls.append("W")
             dismissal_type = DismissalType.BOWLED
         else:
             runs_scored = number
             current_inn.runs += runs_scored
+            current_inn.partnership_runs += runs_scored
+            current_inn.partnership_balls += 1
             current_inn.recent_balls.append(str(runs_scored))
             if runs_scored == 4:
                 current_inn.fours += 1
@@ -345,6 +349,8 @@ class GameEngine:
 
             if dismissed:
                 current_inn.wickets += 1
+                current_inn.partnership_runs = 0
+                current_inn.partnership_balls = 0
                 match.pending_bowler_number = None
                 match.pending_bowler_ball_id = None
                 if match.is_solo_rotation:

@@ -103,17 +103,21 @@ class MediaService:
     }
 
     VIDEOS: Dict[str, List[str]] = {
-        "on_ready": ["on ready.mp4"],
-        "dot": ["dot.mp4", "0 ro 1.mp4"],
-        "1": ["0 ro 1.mp4"],
-        "2": ["2.mp4"],
-        "3": ["3.mp4"],
-        "4": ["4.mp4", "4(1).mp4"],
-        "6": ["6.mp4", "6(1).mp4"],
-        "out": ["out.mp4", "out(1).mp4"],
-        "50": ["50.mp4"],
-        "100": ["100.mp4"],
-        "match_over": ["match over.mp4"],
+        "on_ready": ["batters enter.mp4"],
+        "batters_enter": ["batters enter.mp4"],
+        "bowler_turn": ["bowler_turn.mp4"],
+        "dot": ["dot.mp4"],
+        "1": ["5 runs and also for single.mp4"],
+        "2": ["double.mp4"],
+        "3": ["3runs.mp4"],
+        "4": ["four.mp4"],
+        "5": ["5 runs and also for single.mp4"],
+        "6": ["six.mp4", "six(1).mp4", "six(2).mp4"],
+        "out": ["wicket.mp4", "wicket(1).mp4"],
+        "50": ["fifty.mp4"],
+        "100": ["century.mp4"],
+        "partnership": ["Partnership.mp4"],
+        "match_over": ["win.mp4"],
     }
 
     @classmethod
@@ -145,7 +149,9 @@ class MediaService:
                 )
                 # Cache Telegram's file_id after first upload for zero-bandwidth reuse
                 if not cached_id and getattr(msg, "photo", None):
-                    cls._file_id_cache[image_key] = msg.photo[-1].file_id
+                    fid = getattr(msg.photo[-1], "file_id", None)
+                    if isinstance(fid, str) and fid:
+                        cls._file_id_cache[image_key] = fid
                 if overflow:
                     try:
                         await bot.send_message(chat_id=chat_id, text=overflow, reply_markup=reply_markup, parse_mode="HTML")
@@ -263,12 +269,13 @@ class MediaService:
             filename, path = random.choice(available)
             cached_id = cls._video_file_id_cache.get(filename)
             media = cached_id or FSInputFile(str(path))
+            safe_cap, _ = cls._safe_html_caption(caption)
             for sender in ("send_animation", "send_video"):
                 try:
                     fn = getattr(bot, sender)
                     kwargs = {
                         "chat_id": chat_id,
-                        "caption": caption[:1024],
+                        "caption": safe_cap,
                         "reply_markup": reply_markup,
                         "parse_mode": "HTML",
                     }
@@ -281,7 +288,7 @@ class MediaService:
                         anim = getattr(msg, "animation", None)
                         vid = getattr(msg, "video", None)
                         fid = getattr(anim, "file_id", None) or getattr(vid, "file_id", None)
-                        if fid:
+                        if isinstance(fid, str) and fid:
                             cls._video_file_id_cache[filename] = fid
                     return msg
                 except Exception as e:

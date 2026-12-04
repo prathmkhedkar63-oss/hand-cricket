@@ -870,9 +870,20 @@ class ScoreboardImageGenerator:
             _draw_star(draw, W - 54, 114, 11, frame_col)
 
         clean = _clean_name(username, 20)
+        elo = int(stats.get("elo", 1000))
+        if elo >= 1600:
+            elo_rank = "GRANDMASTER"
+        elif elo >= 1400:
+            elo_rank = "DIAMOND"
+        elif elo >= 1200:
+            elo_rank = "GOLD"
+        elif elo >= 1050:
+            elo_rank = "SILVER"
+        else:
+            elo_rank = "BRONZE"
         _draw_avatar_circle(img, draw, W // 2, 150, 54, clean, avatar_bytes, ring_color=frame_col)
         _draw_text(draw, (W // 2, 226), clean.upper(), font=f_name, fill=(255, 255, 255), anchor="mm")
-        _draw_text(draw, (W // 2, 254), f"MATCHES: {stats.get('matches_played', 0)}  •  STREAK: {stats.get('highest_streak', 0)}", font=f_sub, fill=(195, 214, 242), anchor="mm")
+        _draw_text(draw, (W // 2, 254), f"ELO {elo} ({elo_rank})  •  MATCHES: {stats.get('matches_played', 0)}  •  STREAK: {stats.get('highest_streak', 0)}", font=f_sub, fill=(195, 214, 242), anchor="mm")
 
         grid = [
             ("RUNS", str(runs), "HIGH SCORE", str(stats.get("highest_score", 0))),

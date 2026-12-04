@@ -742,3 +742,161 @@ async def test_score_image_fix_html_caption_and_cpu_ram_optimizations():
     m_cap.result_text = "Alpha won by 6 runs!"
     mt_cap = ScoreboardFormatter.format_match_caption(m_cap)
     assert len(mt_cap.splitlines()) <= 3 and "Alpha" in mt_cap
+
+
+@pytest.mark.asyncio
+async def test_elo_ranks_clutch_badges_and_transient_cleanup():
+    import random
+    import uuid
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from database.json_manager import db
+    from bot.services.stats_service import StatsService
+    from bot.services.game_service import GameService
+    from bot.handlers.player_handlers import _build_profile_text, on_leaderboard_category
+    from game_engine.scoreboard_image import ScoreboardImageGenerator
+
+    base = random.randint(25_000_000, 85_000_000)
+    p1, p2 = base, base + 1
+    await StatsService.get_or_create_user(p1, "EloAce", "EloAce")
+    await StatsService.get_or_create_user(p2, "EloRival", "EloRival")
+
+    try:
+        # 1. p1 bowls a maiden 6-ball over to p2 + defends <= 3 runs -> Clutch Finisher, Maiden Master, +ELO
+        m = GameEngine.create_match(f"m_elo_{uuid.uuid4().hex[:5]}", p1, "EloAce", p2, "EloRival", max_balls=60)
+        for _ in range(7):  # 7x6 = 42 runs by p1 -> out on 0
+            GameEngine.record_bowler_choice(m, p2, 1)
+            GameEngine.record_batsman_choice(m, p1, 6)
+        GameEngine.record_bowler_choice(m, p2, 4)
+        GameEngine.record_batsman_choice(m, p1, 4)
+
+        # 2nd innings: p1 bowls a full maiden over (6 balls of 0) then p2 chases to 40 and gets out -> p1 wins by 2 runs
+        for _ in range(6):
+            GameEngine.record_bowler_choice(m, p1, 2)
+            GameEngine.record_batsman_choice(m, p2, 0)
+        for _ in range(6):
+            GameEngine.record_bowler_choice(m, p1, 2)
+            GameEngine.record_batsman_choice(m, p2, 6)
+        GameEngine.record_bowler_choice(m, p1, 1)
+        GameEngine.record_batsman_choice(m, p2, 4)
+        GameEngine.record_bowler_choice(m, p1, 3)
+        GameEngine.record_batsman_choice(m, p2, 3)
+
+        assert m.winner_id == p1
+        await StatsService.update_match_stats(m)
+
+        stats = await db.load("statistics")
+        s1 = stats[str(p1)]
+        s2 = stats[str(p2)]
+        assert s1["elo"] > 1000
+        assert s2["elo"] < 1000
+        assert "clutch_finisher" in s1["badges"]
+        assert "maiden_master" in s1["badges"]
+        assert StatsService.get_elo_tier(1620)[0] == "Grandmaster"
+
+        # 2. Chase Master badge when chasing target >= 40
+        m2 = GameEngine.create_match(f"m_ch2_{uuid.uuid4().hex[:5]}", p2, "EloRival", p1, "EloAce", max_balls=60)
+        for _ in range(7):
+            GameEngine.record_bowler_choice(m2, p1, 1)
+            GameEngine.record_batsman_choice(m2, p2, 6)
+        GameEngine.record_bowler_choice(m2, p1, 3)
+        GameEngine.record_batsman_choice(m2, p2, 3)
+        for _ in range(8):
+            GameEngine.record_bowler_choice(m2, p2, 1)
+            GameEngine.record_batsman_choice(m2, p1, 6)
+        assert m2.winner_id == p1
+        await StatsService.update_match_stats(m2)
+        stats = await db.load("statistics")
+        assert "chase_master" in stats[str(p1)]["badges"]
+
+        # 3. Profile, ELO leaderboard tab & /card render ELO cleanly
+        prof = await _build_profile_text(p1)
+        assert "ELO" in prof
+        card_jpg = ScoreboardImageGenerator.render_player_card(p1, "EloAce", stats[str(p1)], None)
+        assert card_jpg.startswith(b"\xff\xd8\xff")
+        await StatsService.refresh_leaderboards()
+        cb = MagicMock()
+        cb.data = "lb:elo"
+        cb.message = MagicMock(text="old", edit_text=AsyncMock())
+        cb.answer = AsyncMock()
+        await on_leaderboard_category(cb)
+        assert "ELO RANKINGS" in cb.message.edit_text.call_args[0][0]
+
+        # 4. Auto-clean temporary 15s reminders & typo notices when turn completes/times out
+        m_tm = GameEngine.create_match(f"m_cln_{uuid.uuid4().hex[:5]}", p1, "EloAce", p2, "EloRival", group_chat_id=-1009911)
+        GameService.active_matches[m_tm.match_id] = m_tm
+        tbot = AsyncMock()
+        tbot.send_message.return_value = MagicMock(message_id=5555)
+        with patch("bot.services.game_service.asyncio.sleep", new=AsyncMock()):
+            await GameService._turn_timer_worker(m_tm.match_id, "bowler", tbot, 60)
+        tbot.delete_message.assert_awaited()
+        assert m_tm.match_id not in GameService._transient_msgs
+        GameService.cleanup_match_cache(m_tm.match_id)
+    finally:
+        for tbl in ("users", "statistics"):
+            tbl_data = await db.load(tbl)
+            tbl_data.pop(str(p1), None)
+            tbl_data.pop(str(p2), None)
+            await db.save(tbl, tbl_data)
+
+
+@pytest.mark.asyncio
+async def test_new_video_clips_partnership_bowler_and_batters_enter():
+    import uuid
+    from unittest.mock import AsyncMock, MagicMock
+    from bot.services.media_service import MediaService
+    from bot.services.game_service import GameService
+
+    # 1. All event video keys mapped and compact (< 15 MB each, well below Telegram 50 MB limit)
+    expected_keys = {
+        "on_ready", "batters_enter", "bowler_turn", "dot",
+        "1", "2", "3", "4", "5", "6", "out", "50", "100",
+        "partnership", "match_over",
+    }
+    assert expected_keys.issubset(set(MediaService.VIDEOS.keys()))
+    for key in expected_keys:
+        for fname in MediaService.VIDEOS[key]:
+            path = MediaService._resolve_video_path(fname)
+            assert path is not None and path.exists()
+            assert path.stat().st_size < 15 * 1024 * 1024
+
+    # 2. prompt_bowler sends bowler_turn clip + 5-run / partnership / batters_enter triggers
+    mock_bot = AsyncMock()
+    mock_bot.send_message.return_value = MagicMock(message_id=701)
+    mock_bot.send_animation.return_value = MagicMock(message_id=702, animation=MagicMock(file_id=""))
+    mock_bot.get_user_profile_photos = AsyncMock(return_value=MagicMock(photos=[]))
+    mock_bot._me = MagicMock(username="TestCricketBot")
+
+    m = GameEngine.create_match(
+        f"m_vid_{uuid.uuid4().hex[:5]}",
+        501, "PartnerBat", 502, "PartnerBowl",
+        group_chat_id=-100778899,
+        max_balls=36,
+    )
+    GameService.active_matches[m.match_id] = m
+    try:
+        # Bowler prompt dispatches bowler_turn animation with Go-to-DM button
+        await GameService.prompt_bowler(m, mock_bot)
+        GameService.cancel_turn_timer(m.match_id)
+        anim_captions = [c.kwargs.get("caption", "") for c in mock_bot.send_animation.await_args_list]
+        assert any("bowl in DM" in cap for cap in anim_captions)
+
+        # Play 5 runs x 5 balls -> hits 25 partnership milestone & tests 5-run clip
+        for _ in range(5):
+            GameEngine.record_bowler_choice(m, 502, 2)
+            await GameService.handle_batsman_shot(m.match_id, 501, 5, mock_bot)
+            GameService.cancel_turn_timer(m.match_id)
+
+        assert m.first_innings.partnership_runs == 25
+        anim_captions = [c.kwargs.get("caption", "") for c in mock_bot.send_animation.await_args_list]
+        assert any("25-RUN PARTNERSHIP" in cap for cap in anim_captions)
+
+        # Wicket resets partnership_runs & switches innings -> triggers batters_enter on Innings Break
+        GameEngine.record_bowler_choice(m, 502, 4)
+        await GameService.handle_batsman_shot(m.match_id, 501, 4, mock_bot)
+        GameService.cancel_turn_timer(m.match_id)
+        assert m.first_innings.partnership_runs == 0
+        assert m.current_innings == 2
+        anim_captions = [c.kwargs.get("caption", "") for c in mock_bot.send_animation.await_args_list]
+        assert any("INNINGS BREAK" in cap for cap in anim_captions)
+    finally:
+        GameService.cleanup_match_cache(m.match_id)

@@ -101,12 +101,13 @@ def get_leaderboard_keyboard(active_cat: str = "") -> InlineKeyboardMarkup:
             InlineKeyboardButton(text=_lbl("motm", "🏅 MOTM"), callback_data="lb:motm")
         ],
         [
+            InlineKeyboardButton(text=_lbl("elo", "💎 ELO Rank"), callback_data="lb:elo"),
             InlineKeyboardButton(text=_lbl("winpct", "🔥 Win %"), callback_data="lb:winpct"),
             InlineKeyboardButton(text=_lbl("streak", "⚡ Streak"), callback_data="lb:streak"),
-            InlineKeyboardButton(text="🖼️ Visual Podium", callback_data=f"lb_img:{podium_cat}")
         ],
         [
-            InlineKeyboardButton(text="⬅️ Main Menu", callback_data="hub:main")
+            InlineKeyboardButton(text="🖼️ Visual Podium", callback_data=f"lb_img:{podium_cat}"),
+            InlineKeyboardButton(text="⬅️ Main Menu", callback_data="hub:main"),
         ]
     ])
 
