@@ -136,14 +136,23 @@ class SoloTournamentService:
         if tournament_id in cls._running_countdowns:
             cls._running_countdowns[tournament_id].cancel()
 
-        # Announce start of countdown cleanly with clickable profile names
+        # Announce start of countdown with dynamic Solo Lobby image + clickable profile names
         announcement = cls.build_countdown_caption(t, participants, "02:00")
         try:
             from bot.services.media_service import MediaService
-            msg = await MediaService.send_with_image(
+            from game_engine.scoreboard_image import ScoreboardImageGenerator
+            lobby_bytes = await asyncio.to_thread(
+                ScoreboardImageGenerator.render_solo_lobby_card,
+                t["name"],
+                "1 TO 6",
+                60,
+                "02:00",
+            )
+            msg = await MediaService.send_generated_image(
                 bot=bot_instance,
                 chat_id=group_chat_id,
-                image_key="solo_challenge",
+                image_bytes=lobby_bytes,
+                filename="solo_lobby.jpg",
                 caption=announcement,
                 reply_markup=get_tournament_register_keyboard(tournament_id)
             )

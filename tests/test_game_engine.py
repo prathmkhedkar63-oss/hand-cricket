@@ -624,12 +624,20 @@ async def test_broadcast_image_cards_avatar_cache_and_cleanup():
         assert MediaService.prune_caches(force_gc=True) >= 1
         assert uid not in MediaService._avatar_cache
 
-        # 5. Toss card, Legend-tier card, active tab keyboards, and Group Toss button
+        # 5. Toss card, Legend/Elite/Pro cards, themed Over cards, Solo Lobby card, active tab keyboards, and Group Toss button
         from bot.keyboards.game_keyboards import get_leaderboard_keyboard, get_group_start_keyboard
-        toss_jpg = ScoreboardImageGenerator.render_toss_card("Alpha", "Bravo", "heads", "bat", av_bytes, None)
-        legend_jpg = ScoreboardImageGenerator.render_player_card(uid, "LegendHero", {"total_runs": 620, "matches_won": 22}, av_bytes)
-        assert toss_jpg.startswith(b"\xff\xd8\xff")
-        assert legend_jpg.startswith(b"\xff\xd8\xff")
+        from game_engine.scoreboard_image import _load_template_bytes
+        toss_jpg = ScoreboardImageGenerator.render_toss_card("🏆 Alpha", "Bravo", "heads", "bat", av_bytes, None)
+        legend_jpg = ScoreboardImageGenerator.render_player_card(uid, "LegendHero", {"total_runs": 620, "matches_won": 22, "fours": 10, "sixes": 20}, av_bytes)
+        elite_jpg = ScoreboardImageGenerator.render_player_card(uid, "EliteHero", {"total_runs": 210, "matches_won": 9, "fours": 8, "sixes": 12}, av_bytes)
+        over_jpg = ScoreboardImageGenerator.render_over_card(m_vs, m_vs.first_innings, avatars={101: av_bytes})
+        lobby_jpg = ScoreboardImageGenerator.render_solo_lobby_card("Solo Cup #a92c")
+        for themed_jpg in (toss_jpg, legend_jpg, elite_jpg, over_jpg, lobby_jpg):
+            assert themed_jpg.startswith(b"\xff\xd8\xff")
+            assert len(themed_jpg) < 85 * 1024
+        for tpl_name in ("crimson_clash", "royal_gold", "vs_clash", "ember_surge", "cyber_cyan", "card_neon_portrait", "card_elite_violet", "card_legend_gold"):
+            raw_tpl = _load_template_bytes(tpl_name)
+            assert raw_tpl is not None and len(raw_tpl) < 40 * 1024
 
         lb_kb = get_leaderboard_keyboard("wickets")
         flat_lb = [b for row in lb_kb.inline_keyboard for b in row]
