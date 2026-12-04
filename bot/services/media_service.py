@@ -23,8 +23,8 @@ class MediaService:
     _file_id_cache: Dict[str, str] = {}
     _video_file_id_cache: Dict[str, str] = {}
     _avatar_cache: "OrderedDict[int, Tuple[float, bytes]]" = OrderedDict()
-    MAX_AVATAR_CACHE: int = 48
-    AVATAR_TTL_SECONDS: int = 1800  # 30 minutes
+    MAX_AVATAR_CACHE: int = 24
+    AVATAR_TTL_SECONDS: int = 900  # 15 minutes
 
     @classmethod
     def prune_caches(cls, force_gc: bool = False) -> int:

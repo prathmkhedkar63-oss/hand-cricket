@@ -63,16 +63,36 @@ class JSONDatabaseManager:
         "notifications": 100,
         "audit_logs": 300
     }
-    COLD_TABLES = {"audit_logs", "ball_history", "notifications", "reports", "leaderboard"}
+    COLD_TABLES = {"audit_logs", "ball_history", "notifications", "reports", "leaderboard", "hosts", "admins"}
+
+    def _set_cache(self, table: str, data: Any) -> Any:
+        self._cache[table] = data
+        self._cache_access[table] = time.monotonic()
+        return data
+
+    def _evict_tables(self, tables) -> int:
+        removed = 0
+        for tbl in list(tables):
+            if tbl in self._cache:
+                self._cache.pop(tbl, None)
+                self._cache_access.pop(tbl, None)
+                removed += 1
+        return removed
 
     def evict_cold_caches(self) -> int:
         """Evicts cold admin/log tables from in-memory cache so RAM stays lean on Render Free Tier."""
-        removed = 0
-        for tbl in self.COLD_TABLES:
-            if tbl in self._cache:
-                self._cache.pop(tbl, None)
-                removed += 1
-        return removed
+        return self._evict_tables(self.COLD_TABLES)
+
+    def evict_idle_caches(self, max_idle_seconds: float = 300.0) -> int:
+        """Evicts non-essential cached tables idle for at least max_idle_seconds."""
+        now = time.monotonic()
+        exempt = {"settings"}
+        stale = [
+            tbl
+            for tbl in list(self._cache.keys())
+            if tbl not in exempt and (max_idle_seconds <= 0 or (now - self._cache_access.get(tbl, 0.0)) >= max_idle_seconds)
+        ]
+        return self._evict_tables(stale)
 
     def __init__(self, data_dir: Optional[Path] = None, backup_dir: Optional[Path] = None, database_url: Optional[str] = None):
         self.data_dir = data_dir or settings.DATA_DIR
@@ -90,6 +110,7 @@ class JSONDatabaseManager:
         self._pg_init_lock: Optional[asyncio.Lock] = None
         self._pg_failed: bool = False
         self._cache: Dict[str, Any] = {}
+        self._cache_access: Dict[str, float] = {}
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.backup_manager = BackupManager(self.data_dir, self.backup_dir, settings.MAX_BACKUP_COPIES)
         self.initialize_tables()
@@ -137,8 +158,9 @@ class JSONDatabaseManager:
                 if "[YOUR-PASSWORD]" in dsn:
                     raise ValueError("DATABASE_URL still contains the placeholder [YOUR-PASSWORD]")
                 connect_kwargs: Dict[str, Any] = {
-                    "min_size": 1,
+                    "min_size": 0,
                     "max_size": 2,
+                    "max_inactive_connection_lifetime": 120.0,
                     "statement_cache_size": 0,  # Compatible with Supabase/PgBouncer transaction poolers
                 }
                 if "localhost" not in safe_host and "127.0.0.1" not in safe_host and "sslmode=" not in dsn:
@@ -270,11 +292,13 @@ class JSONDatabaseManager:
     async def load(self, table: str) -> Any:
         """Asynchronously loads table data using in-memory cache with external DB / disk fallback."""
         if table in self._cache:
+            self._cache_access[table] = time.monotonic()
             return self._cache[table]
 
         async_lock = locker.get_async_lock(table)
         async with async_lock:
             if table in self._cache:
+                self._cache_access[table] = time.monotonic()
                 return self._cache[table]
 
             pool = await self._get_pg_pool()
@@ -285,8 +309,7 @@ class JSONDatabaseManager:
                         if row is not None:
                             raw = row["payload"]
                             data = json.loads(raw) if isinstance(raw, str) else raw
-                            self._cache[table] = data
-                            return data
+                            return self._set_cache(table, data)
                         # Missing table row: seed from local JSON or default schema
                         data = self.load_sync(table)
                         await conn.execute(
@@ -299,15 +322,13 @@ class JSONDatabaseManager:
                             json.dumps(data, ensure_ascii=False),
                             time.time(),
                         )
-                        self._cache[table] = data
-                        return data
+                        return self._set_cache(table, data)
                 except Exception as e:
                     logger.warning(f"External DB load failed for '{table}', falling back to JSON: {e}")
 
             loop = asyncio.get_running_loop()
             data = await loop.run_in_executor(None, self.load_sync, table)
-            self._cache[table] = data
-            return data
+            return self._set_cache(table, data)
 
     async def save(self, table: str, data: Any):
         """Asynchronously writes table data to external DB (or local atomic JSON) and updates cache."""
@@ -316,7 +337,7 @@ class JSONDatabaseManager:
             if len(data) > cap:
                 data = data[-cap:]
 
-        self._cache[table] = data
+        self._set_cache(table, data)
         async_lock = locker.get_async_lock(table)
         async with async_lock:
             pool = await self._get_pg_pool()

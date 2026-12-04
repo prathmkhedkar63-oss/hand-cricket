@@ -1,4 +1,5 @@
 import time
+import weakref
 from collections import deque
 from typing import Callable, Dict, Any, Awaitable, Deque
 from aiogram import BaseMiddleware
@@ -11,6 +12,8 @@ class RateLimitMiddleware(BaseMiddleware):
     - Detects rapid flooding (>8 actions in 5s) and applies a 10s temporary mute
     - Automatically prunes stale entries to keep RAM usage flat
     """
+    _instances: "weakref.WeakSet[RateLimitMiddleware]" = weakref.WeakSet()
+
     def __init__(self, limit_seconds: float = 0.4, flood_count: int = 8, flood_window: float = 5.0, mute_seconds: float = 10.0):
         self.limit_seconds = limit_seconds
         self.flood_count = flood_count
@@ -20,9 +23,16 @@ class RateLimitMiddleware(BaseMiddleware):
         self.user_timestamps: Dict[int, Deque[float]] = {}
         self.muted_until: Dict[int, float] = {}
         self.mute_notified: Dict[int, float] = {}
+        RateLimitMiddleware._instances.add(self)
+
+    @classmethod
+    def prune_all(cls, now: float = None) -> None:
+        ts = now if now is not None else time.time()
+        for inst in list(cls._instances):
+            inst._prune_stale(ts, force=True)
 
     def _prune_stale(self, now: float, force: bool = False):
-        if force or len(self.user_last_action) > 200:
+        if force or len(self.user_last_action) > 80:
             cutoff = now - 60.0
             stale = [uid for uid, ts in self.user_last_action.items() if ts < cutoff]
             for uid in stale:

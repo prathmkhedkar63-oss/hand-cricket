@@ -24,6 +24,28 @@ class SoloTournamentService:
     _transient_reminders: Dict[str, List[Tuple[int, int]]] = {}
     REFRESH_DEBOUNCE_SECONDS: float = 1.5
 
+    @classmethod
+    def _clear_tournament_state(cls, tournament_id: str) -> None:
+        cls._last_refresh_ts.pop(tournament_id, None)
+        pending = cls._pending_refresh_tasks.pop(tournament_id, None)
+        if pending and not pending.done():
+            pending.cancel()
+
+    @classmethod
+    def prune_stale(cls, max_age: float = 3600.0) -> int:
+        now = time.monotonic()
+        stale_ts = [
+            tid
+            for tid, ts in list(cls._last_refresh_ts.items())
+            if tid not in cls._running_countdowns and (now - ts) > max_age
+        ]
+        for tid in stale_ts:
+            cls._clear_tournament_state(tid)
+        for tid, task in list(cls._pending_refresh_tasks.items()):
+            if task.done():
+                cls._pending_refresh_tasks.pop(tid, None)
+        return len(stale_ts)
+
     @staticmethod
     def build_countdown_caption(t: Dict[str, Any], participants: List[Dict[str, Any]], time_str: str) -> str:
         player_lines = "\n".join(
@@ -223,6 +245,7 @@ class SoloTournamentService:
         if tournament_id in cls._running_countdowns:
             cls._running_countdowns[tournament_id].cancel()
             del cls._running_countdowns[tournament_id]
+        cls._clear_tournament_state(tournament_id)
         await cls._cleanup_reminders(tournament_id, bot_instance)
 
         tournaments = await db.load("tournaments")
@@ -351,6 +374,7 @@ class SoloTournamentService:
 
     @classmethod
     async def _launch_solo_tournament(cls, tournament_id: str, bot_instance):
+        cls._clear_tournament_state(tournament_id)
         await cls._cleanup_reminders(tournament_id, bot_instance)
         tournaments = await db.load("tournaments")
         t = tournaments.get(tournament_id)

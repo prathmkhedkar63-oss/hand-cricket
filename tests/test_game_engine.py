@@ -900,3 +900,62 @@ async def test_new_video_clips_partnership_bowler_and_batters_enter():
         assert any("INNINGS BREAK" in cap for cap in anim_captions)
     finally:
         GameService.cleanup_match_cache(m.match_id)
+
+
+def test_ram_optimization_cache_eviction_and_pruning(tmp_path):
+    import time
+    import uvicorn
+    from collections import deque
+    from database.json_manager import JSONDatabaseManager
+    from bot.middlewares.rate_limit_middleware import RateLimitMiddleware
+    from bot.services.solo_tournament_service import SoloTournamentService
+    from backend.main import app
+
+    local_db = JSONDatabaseManager(data_dir=tmp_path)
+    local_db._set_cache("audit_logs", [{"action": "test"}])
+    local_db._set_cache("hosts", {"1": {"name": "h"}})
+    local_db._set_cache("users", {"10": {"username": "u10"}})
+    local_db._set_cache("matches", {"m1": {"status": "completed"}})
+    local_db._set_cache("settings", {"bot_enabled": True})
+
+    removed_cold = local_db.evict_cold_caches()
+    assert removed_cold == 2
+    assert "audit_logs" not in local_db._cache
+    assert "hosts" not in local_db._cache
+    assert "users" in local_db._cache
+    assert "matches" in local_db._cache
+
+    removed_idle = local_db.evict_idle_caches(max_idle_seconds=0.0)
+    assert removed_idle == 2
+    assert "matches" not in local_db._cache
+    assert "users" not in local_db._cache
+    assert "settings" in local_db._cache
+
+    rl = RateLimitMiddleware()
+    now = time.time()
+    rl.user_last_action[1] = now - 120.0
+    rl.user_timestamps[1] = deque([now - 120.0])
+    rl.user_last_action[2] = now - 5.0
+    rl.user_timestamps[2] = deque([now - 5.0])
+    RateLimitMiddleware.prune_all(now)
+    assert 1 not in rl.user_last_action
+    assert 2 in rl.user_last_action
+
+    SoloTournamentService._last_refresh_ts["t_stale_test"] = time.monotonic() - 4000.0
+    pruned_solo = SoloTournamentService.prune_stale(max_age=3600.0)
+    assert pruned_solo >= 1
+    assert "t_stale_test" not in SoloTournamentService._last_refresh_ts
+
+    cfg = uvicorn.Config(
+        app=app,
+        host="127.0.0.1",
+        port=8000,
+        log_level="warning",
+        access_log=False,
+        backlog=64,
+        limit_concurrency=32,
+        timeout_keep_alive=5,
+        h11_max_incomplete_event_size=16384,
+    )
+    assert cfg.backlog == 64
+    assert cfg.limit_concurrency == 32

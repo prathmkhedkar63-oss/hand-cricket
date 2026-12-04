@@ -66,7 +66,7 @@ class AuthMiddleware(BaseMiddleware):
     _known_groups: set = set()
     _groups_hydrated: bool = False
     _seen_users: "OrderedDict[int, Tuple[float, str]]" = OrderedDict()
-    MAX_SEEN_USERS: int = 150
+    MAX_SEEN_USERS: int = 80
     SEEN_USER_TTL: float = 120.0
 
     async def __call__(
