@@ -87,25 +87,25 @@ class GameService:
             if len(bucket) > 12:
                 del bucket[:-12]
 
+    @staticmethod
+    async def _safe_delete_message(bot: Optional[Bot], chat_id: Optional[int], message_id: Optional[int]) -> None:
+        if bot and chat_id and isinstance(message_id, int):
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=message_id)
+            except Exception:
+                pass
+
     @classmethod
     async def cleanup_transients(cls, match_id: str, bot: Optional[Bot]) -> None:
         items = cls._transient_msgs.pop(match_id, [])
         if not bot or not items:
             return
-        for cid, mid in items:
-            try:
-                await bot.delete_message(chat_id=cid, message_id=mid)
-            except Exception:
-                pass
+        await asyncio.gather(*(cls._safe_delete_message(bot, cid, mid) for cid, mid in items))
 
     @classmethod
-    async def _delete_last_prompt(cls, match_id: str, chat_id: Optional[int], bot: Bot):
+    async def _delete_last_prompt(cls, match_id: str, chat_id: Optional[int], bot: Optional[Bot]):
         msg_id = cls._last_prompt_msg_id.pop(match_id, None)
-        if msg_id and chat_id:
-            try:
-                await bot.delete_message(chat_id=chat_id, message_id=msg_id)
-            except Exception:
-                pass
+        await cls._safe_delete_message(bot, chat_id, msg_id)
 
     @classmethod
     async def recover_active_matches(cls):
@@ -416,7 +416,11 @@ class GameService:
             team2_members=team2_members,
         )
 
-        await cls.save_match(match)
+        _, av1, av2 = await asyncio.gather(
+            cls.save_match(match),
+            MediaService.get_user_avatar_bytes(bot, match.player1_id),
+            MediaService.get_user_avatar_bytes(bot, match.player2_id),
+        )
 
         # 1. Send single clean VS Match Start graphic + caption (zero Ball-0 scorecard spam)
         try:
@@ -425,10 +429,6 @@ class GameService:
             p2_clean = match.player2_username.lstrip("@")
             bat_clean = match.current_batsman_username.lstrip("@")
             bowl_clean = match.current_bowler_username.lstrip("@")
-            av1, av2 = await asyncio.gather(
-                MediaService.get_user_avatar_bytes(bot, match.player1_id),
-                MediaService.get_user_avatar_bytes(bot, match.player2_id),
-            )
             vs_bytes = await asyncio.to_thread(
                 ScoreboardImageGenerator.render_versus_card,
                 match,
@@ -494,14 +494,16 @@ class GameService:
             f"🏏 Facing: <b>{bat_clean}</b> • {score_line}\n"
             f"Type <b>{match.min_number}–{match.max_number}</b> here (secret, 60s)"
         )
-        try:
-            await bot.send_message(chat_id=bowler_id, text=dm_text, parse_mode="HTML")
-        except Exception as e:
-            logger.warning(f"Could not send private message to bowler {bowler_id}: {e}. Bowler must /start the bot.")
 
-        # Send compact 'Go to Bot DM' URL button in group (deleting previous stale prompt)
-        if match.group_chat_id and match.group_chat_id != bowler_id:
-            await cls._delete_last_prompt(match.match_id, match.group_chat_id, bot)
+        async def _send_dm() -> None:
+            try:
+                await bot.send_message(chat_id=bowler_id, text=dm_text, parse_mode="HTML")
+            except Exception as e:
+                logger.warning(f"Could not send private message to bowler {bowler_id}: {e}. Bowler must /start the bot.")
+
+        async def _send_group_prompt() -> None:
+            if not (match.group_chat_id and match.group_chat_id != bowler_id):
+                return
             bot_uname = cls._get_bot_username(bot)
             bowl_tag = format_user_tag(bowler_id, match.current_bowler_username)
             try:
@@ -516,6 +518,12 @@ class GameService:
                     cls._last_prompt_msg_id[match.match_id] = p_msg.message_id
             except Exception as e:
                 logger.error(f"Failed to send Go-to-DM prompt in group: {e}")
+
+        tasks = [_send_dm()]
+        if match.group_chat_id and match.group_chat_id != bowler_id:
+            tasks.append(cls._delete_last_prompt(match.match_id, match.group_chat_id, bot))
+            tasks.append(_send_group_prompt())
+        await asyncio.gather(*tasks)
 
         cls.start_turn_timer(match.match_id, "bowler", bot)
 
@@ -543,23 +551,36 @@ class GameService:
             return
 
         if match.group_chat_id:
-            await cls._delete_last_prompt(match.match_id, match.group_chat_id, bot)
             bat_tag = format_user_tag(batsman_id, match.current_batsman_username)
             group_prompt = f"🏏 {bat_tag}, play your shot (<b>{match.min_number}–{match.max_number}</b>) • ⏱️ 60s"
-            try:
-                p_msg = await bot.send_message(
-                    chat_id=match.group_chat_id,
-                    text=group_prompt,
-                    parse_mode="HTML"
-                )
-                if p_msg and isinstance(getattr(p_msg, "message_id", None), int):
-                    cls._last_prompt_msg_id[match.match_id] = p_msg.message_id
-            except Exception as e:
-                logger.error(f"Failed to send batting prompt to group: {e}")
+
+            async def _send_bat_prompt() -> None:
+                try:
+                    p_msg = await bot.send_message(
+                        chat_id=match.group_chat_id,
+                        text=group_prompt,
+                        parse_mode="HTML"
+                    )
+                    if p_msg and isinstance(getattr(p_msg, "message_id", None), int):
+                        cls._last_prompt_msg_id[match.match_id] = p_msg.message_id
+                except Exception as e:
+                    logger.error(f"Failed to send batting prompt to group: {e}")
+
+            await asyncio.gather(
+                cls._delete_last_prompt(match.match_id, match.group_chat_id, bot),
+                _send_bat_prompt(),
+            )
         cls.start_turn_timer(match.match_id, "batsman", bot)
 
     @classmethod
-    async def handle_bowler_delivery(cls, match_id: str, bowler_id: int, number: int, bot: Bot) -> Tuple[bool, str]:
+    async def handle_bowler_delivery(
+        cls,
+        match_id: str,
+        bowler_id: int,
+        number: int,
+        bot: Bot,
+        source_message: Optional[Message] = None,
+    ) -> Tuple[bool, str]:
         match = await cls.get_match(match_id)
         if not match:
             return False, "Match not found."
@@ -574,17 +595,97 @@ class GameService:
             cls._bot_human_bowl_history.setdefault(match_id, []).append(number)
 
         cls.cancel_turn_timer(match_id)
-        await cls.cleanup_transients(match_id, bot)
         await cls.save_match(match, flush_disk=False)
 
-        # Notify group/DM that bowler bowled, prompt the batsman & start batsman timer
-        await cls.prompt_batsman_in_group(match, bot)
-
         bat_clean = match.current_batsman_username.lstrip("@")
+        is_vs_bot = (match.current_batsman_id == BotPsychologyEngine.BOT_USER_ID)
+        confirm_text = (
+            f"🔒 Bowled <b>{number}</b> — @HandCricketAI batting..."
+            if is_vs_bot
+            else f"🔒 Bowled <b>{number}</b>! Waiting for <b>{bat_clean}</b> to bat."
+        )
+
+        # Send DM feedback + cleanup transients + prompt batsman concurrently
+        concurrent_ops = [
+            cls.cleanup_transients(match_id, bot),
+            cls.prompt_batsman_in_group(match, bot),
+        ]
+        if source_message is not None:
+            concurrent_ops.append(cls.react_positive(source_message))
+            concurrent_ops.append(source_message.reply(confirm_text, parse_mode="HTML"))
+        await asyncio.gather(*concurrent_ops)
+
         return True, f"🔒 Bowled <b>{number}</b>! Waiting for <b>{bat_clean}</b> to bat."
 
+    _RUN_VIDEO_KEYS: Dict[int, str] = {0: "dot", 1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6"}
+
     @classmethod
-    async def handle_batsman_shot(cls, match_id: str, batsman_id: int, number: int, bot: Bot) -> Tuple[bool, str]:
+    async def _send_ball_outcome(cls, match: MatchState, ball: Any, recent: list, prev_part: int, is_match_end: bool, bot: Bot) -> None:
+        if not match.group_chat_id:
+            return
+        ball_text = ScoreboardFormatter.format_ball_result(ball, match, recent_runs=recent)
+        prev_runs = ball.current_score - (0 if ball.is_wicket else ball.runs_scored)
+        inn_after = match.second_innings if ball.innings_num == 2 else match.first_innings
+        new_part = inn_after.partnership_runs if inn_after else 0
+        part_balls = inn_after.partnership_balls if inn_after else 0
+        hit_hundred = (not ball.is_wicket) and (prev_runs < 100 <= ball.current_score)
+        hit_fifty = (not ball.is_wicket) and (prev_runs < 50 <= ball.current_score)
+        stand_milestone = next(
+            (m for m in (25, 50, 75, 100, 150, 200) if not ball.is_wicket and prev_part < m <= new_part),
+            None,
+        )
+        try:
+            if ball.is_wicket:
+                await MediaService.send_video_or_animation(bot, match.group_chat_id, "out", ball_text)
+            elif hit_hundred or hit_fifty:
+                from game_engine.scoreboard_image import ScoreboardImageGenerator
+                vkey = "100" if hit_hundred else "50"
+                m_title = "💯 CENTURY!" if hit_hundred else "🔥 HALF-CENTURY!"
+                m_file = "milestone_100.jpg" if hit_hundred else "milestone_50.jpg"
+                m_cap = (
+                    f"👑 <b>CENTURY!</b> {ball.batsman_username.lstrip('@')} reaches <b>{ball.current_score}*</b>!"
+                    if hit_hundred
+                    else f"🔥 <b>FIFTY!</b> {ball.batsman_username.lstrip('@')} reaches <b>{ball.current_score}*</b>!"
+                )
+                _, av = await asyncio.gather(
+                    MediaService.send_video_or_animation(bot, match.group_chat_id, vkey, ball_text),
+                    MediaService.get_user_avatar_bytes(bot, ball.batsman_id),
+                )
+                try:
+                    ms_bytes = await asyncio.to_thread(
+                        ScoreboardImageGenerator.render_milestone_card,
+                        ball.batsman_username, m_title, f"{ball.current_score}* ({ball.ball_number} balls)", av,
+                    )
+                    await MediaService.send_generated_image(bot, match.group_chat_id, ms_bytes, m_file, m_cap)
+                except Exception:
+                    pass
+            else:
+                vkey = cls._RUN_VIDEO_KEYS.get(ball.runs_scored)
+                if vkey:
+                    await MediaService.send_video_or_animation(bot, match.group_chat_id, vkey, ball_text)
+                else:
+                    await bot.send_message(chat_id=match.group_chat_id, text=ball_text, parse_mode="HTML")
+
+            if stand_milestone and not is_match_end and not (hit_hundred or hit_fifty):
+                bat_tag = format_user_tag(ball.batsman_id, ball.batsman_username)
+                await MediaService.send_video_or_animation(
+                    bot,
+                    match.group_chat_id,
+                    "partnership",
+                    f"🤝 <b>{stand_milestone}-RUN PARTNERSHIP!</b>\n🏏 {bat_tag} powers the unbroken stand to <b>{new_part}*</b> ({part_balls}b)!",
+                )
+        except Exception as e:
+            logger.error(f"Failed to announce ball result: {e}")
+
+    @classmethod
+    async def handle_batsman_shot(
+        cls,
+        match_id: str,
+        batsman_id: int,
+        number: int,
+        bot: Bot,
+        source_message: Optional[Message] = None,
+    ) -> Tuple[bool, str]:
         match = await cls.get_match(match_id)
         if not match:
             return False, "Match not found."
@@ -593,7 +694,6 @@ class GameService:
         prev_bat_id = match.current_batsman_id
         prev_bat_uname = match.current_batsman_username
         prev_bowl_id = match.current_bowler_id
-        prev_bowl_uname = match.current_bowler_username
         prev_completed_overs = match.solo_completed_overs
         inn_before = match.second_innings if match.current_innings == 2 else match.first_innings
         prev_part = inn_before.partnership_runs if inn_before else 0
@@ -608,9 +708,8 @@ class GameService:
             cls._bot_human_bat_history.setdefault(match_id, []).append(number)
 
         cls.cancel_turn_timer(match_id)
-        await cls.cleanup_transients(match_id, bot)
 
-        # Buffer ball in memory; flush to disk at over end, innings break, or match completion
+        # Buffer ball in memory; update in-memory match cache immediately
         cls._pending_balls.append(ball.model_dump())
         is_over_end = (
             (match.solo_completed_overs > prev_completed_overs)
@@ -620,13 +719,7 @@ class GameService:
         is_innings_break = (match.current_innings != old_innings)
         is_match_end = (match.status in [MatchStatus.COMPLETED, MatchStatus.TIED])
         should_flush = is_over_end or is_innings_break or is_match_end
-
-        if should_flush:
-            if not is_match_end:
-                await cls.flush_pending_balls()
-            await cls.save_match(match, flush_disk=True)
-        else:
-            await cls.save_match(match, flush_disk=False)
+        await cls.save_match(match, flush_disk=False)
 
         # Track recent runs for achievement commentary (e.g. hat-trick of sixes)
         inn_key = f"{match.match_id}_{ball.innings_num}"
@@ -636,79 +729,34 @@ class GameService:
         else:
             recent.clear()
 
-        # 1. Announce ball result in group (auto-clean previous turn prompt, never reveal bowler number)
+        async def _persist_if_needed() -> None:
+            if not should_flush:
+                return
+            if not is_match_end:
+                await cls.flush_pending_balls()
+            await cls.save_match(match, flush_disk=True)
+
+        inn_obj = (match.first_innings if ball.innings_num == 1 else match.second_innings) if (is_over_end and not is_innings_break and not is_match_end) else None
+
+        # Wave 1: Execute cleanup, prompt deletion, DB flush, emoji reaction, ball clip & over avatar fetch concurrently
+        wave1: list = [
+            cls.cleanup_transients(match_id, bot),
+            _persist_if_needed(),
+        ]
+        if source_message is not None:
+            wave1.append(cls.react_positive(source_message))
         if match.group_chat_id:
-            await cls._delete_last_prompt(match.match_id, match.group_chat_id, bot)
-            ball_text = ScoreboardFormatter.format_ball_result(ball, match, recent_runs=recent)
-            prev_runs = ball.current_score - (0 if ball.is_wicket else ball.runs_scored)
-            inn_after = match.second_innings if ball.innings_num == 2 else match.first_innings
-            new_part = inn_after.partnership_runs if inn_after else 0
-            part_balls = inn_after.partnership_balls if inn_after else 0
-            hit_hundred = (not ball.is_wicket) and (prev_runs < 100 <= ball.current_score)
-            hit_fifty = (not ball.is_wicket) and (prev_runs < 50 <= ball.current_score)
-            stand_milestone = next(
-                (m for m in (25, 50, 75, 100, 150, 200) if not ball.is_wicket and prev_part < m <= new_part),
-                None,
-            )
-            try:
-                if ball.is_wicket:
-                    await MediaService.send_video_or_animation(bot, match.group_chat_id, "out", ball_text)
-                elif hit_hundred:
-                    await MediaService.send_video_or_animation(bot, match.group_chat_id, "100", ball_text)
-                    try:
-                        from game_engine.scoreboard_image import ScoreboardImageGenerator
-                        av = await MediaService.get_user_avatar_bytes(bot, ball.batsman_id)
-                        ms_bytes = await asyncio.to_thread(
-                            ScoreboardImageGenerator.render_milestone_card,
-                            ball.batsman_username, "💯 CENTURY!", f"{ball.current_score}* ({ball.ball_number} balls)", av
-                        )
-                        await MediaService.send_generated_image(bot, match.group_chat_id, ms_bytes, "milestone_100.jpg", f"👑 <b>CENTURY!</b> {ball.batsman_username.lstrip('@')} reaches <b>{ball.current_score}*</b>!")
-                    except Exception:
-                        pass
-                elif hit_fifty:
-                    await MediaService.send_video_or_animation(bot, match.group_chat_id, "50", ball_text)
-                    try:
-                        from game_engine.scoreboard_image import ScoreboardImageGenerator
-                        av = await MediaService.get_user_avatar_bytes(bot, ball.batsman_id)
-                        ms_bytes = await asyncio.to_thread(
-                            ScoreboardImageGenerator.render_milestone_card,
-                            ball.batsman_username, "🔥 HALF-CENTURY!", f"{ball.current_score}* ({ball.ball_number} balls)", av
-                        )
-                        await MediaService.send_generated_image(bot, match.group_chat_id, ms_bytes, "milestone_50.jpg", f"🔥 <b>FIFTY!</b> {ball.batsman_username.lstrip('@')} reaches <b>{ball.current_score}*</b>!")
-                    except Exception:
-                        pass
-                elif ball.runs_scored == 6:
-                    await MediaService.send_video_or_animation(bot, match.group_chat_id, "6", ball_text)
-                elif ball.runs_scored == 5:
-                    await MediaService.send_video_or_animation(bot, match.group_chat_id, "5", ball_text)
-                elif ball.runs_scored == 4:
-                    await MediaService.send_video_or_animation(bot, match.group_chat_id, "4", ball_text)
-                elif ball.runs_scored == 3:
-                    await MediaService.send_video_or_animation(bot, match.group_chat_id, "3", ball_text)
-                elif ball.runs_scored == 2:
-                    await MediaService.send_video_or_animation(bot, match.group_chat_id, "2", ball_text)
-                elif ball.runs_scored == 1:
-                    await MediaService.send_video_or_animation(bot, match.group_chat_id, "1", ball_text)
-                elif ball.runs_scored == 0:
-                    await MediaService.send_video_or_animation(bot, match.group_chat_id, "dot", ball_text)
-                else:
-                    await bot.send_message(chat_id=match.group_chat_id, text=ball_text, parse_mode="HTML")
+            wave1.append(cls._delete_last_prompt(match.match_id, match.group_chat_id, bot))
+            wave1.append(cls._send_ball_outcome(match, ball, recent, prev_part, is_match_end, bot))
+        need_over_av = bool(match.group_chat_id and inn_obj is not None)
+        if need_over_av:
+            wave1.append(MediaService.get_user_avatar_bytes(bot, inn_obj.batsman_id))
 
-                if stand_milestone and not is_match_end and not (hit_hundred or hit_fifty):
-                    bat_tag = format_user_tag(ball.batsman_id, ball.batsman_username)
-                    await MediaService.send_video_or_animation(
-                        bot,
-                        match.group_chat_id,
-                        "partnership",
-                        f"🤝 <b>{stand_milestone}-RUN PARTNERSHIP!</b>\n🏏 {bat_tag} powers the unbroken stand to <b>{new_part}*</b> ({part_balls}b)!",
-                    )
-            except Exception as e:
-                logger.error(f"Failed to announce ball result: {e}")
+        wave1_res = await asyncio.gather(*wave1)
+        bat_av = wave1_res[-1] if need_over_av else None
 
-            # 2. Post Over Scoreboard image at end of over (compact caption + Solo rotation folded in)
-            is_innings_break = (match.current_innings != old_innings)
-            is_match_end = (match.status in [MatchStatus.COMPLETED, MatchStatus.TIED])
-
+        # 2. Post Over Scoreboard image at end of over (compact caption + Solo rotation folded in)
+        if match.group_chat_id:
             solo_note = None
             if match.is_solo_rotation and not is_match_end:
                 bat_tag = format_user_tag(match.current_batsman_id, match.current_batsman_username)
@@ -730,24 +778,19 @@ class GameService:
             if not is_match_end and (is_over_end or is_innings_break):
                 sb_text = ScoreboardFormatter.format_live_scoreboard(match)
                 try:
-                    if is_over_end and not is_innings_break:
+                    if is_over_end and not is_innings_break and inn_obj:
                         from game_engine.scoreboard_image import ScoreboardImageGenerator
-                        inn_obj = match.first_innings if ball.innings_num == 1 else match.second_innings
-                        if inn_obj:
-                            bat_av = await MediaService.get_user_avatar_bytes(bot, inn_obj.batsman_id)
-                            over_bytes = await asyncio.to_thread(
-                                ScoreboardImageGenerator.render_over_card,
-                                match,
-                                inn_obj,
-                                None,
-                                {inn_obj.batsman_id: bat_av},
-                            )
-                            over_cap = ScoreboardFormatter.format_over_caption(match, inn_obj, solo_note=solo_note)
-                            new_sb = await MediaService.send_generated_image(
-                                bot, match.group_chat_id, over_bytes, "over_summary.jpg", over_cap
-                            )
-                        else:
-                            new_sb = await bot.send_message(chat_id=match.group_chat_id, text=sb_text, parse_mode="HTML")
+                        over_bytes = await asyncio.to_thread(
+                            ScoreboardImageGenerator.render_over_card,
+                            match,
+                            inn_obj,
+                            None,
+                            {inn_obj.batsman_id: bat_av},
+                        )
+                        over_cap = ScoreboardFormatter.format_over_caption(match, inn_obj, solo_note=solo_note)
+                        new_sb = await MediaService.send_generated_image(
+                            bot, match.group_chat_id, over_bytes, "over_summary.jpg", over_cap
+                        )
                     else:
                         new_sb = await bot.send_message(chat_id=match.group_chat_id, text=sb_text, parse_mode="HTML")
                     if new_sb and isinstance(getattr(new_sb, "message_id", None), int):
@@ -795,24 +838,33 @@ class GameService:
         # 4. Check if Match Completed
         if match.status in [MatchStatus.COMPLETED, MatchStatus.TIED]:
             cls.cleanup_match_cache(match.match_id)
-            await StatsService.update_match_stats(match)
-            await cls.cleanup_match_db(match.match_id)
-
             summary_text = ScoreboardFormatter.format_match_summary(match)
             match_caption = ScoreboardFormatter.format_match_caption(match)
+
             if match.group_chat_id:
+                avatar_ids = (
+                    [int(p["user_id"]) for p in list(match.solo_player_stats.values())[:4]]
+                    if match.is_solo_rotation and match.solo_player_stats
+                    else [match.player1_id, match.player2_id]
+                )
+
+                async def _send_match_over_clip() -> None:
+                    try:
+                        await MediaService.send_video_or_animation(
+                            bot, match.group_chat_id, "match_over", "🏁 <b>MATCH OVER!</b>"
+                        )
+                    except Exception:
+                        pass
+
+                _, _, _, *av_list = await asyncio.gather(
+                    StatsService.update_match_stats(match),
+                    cls.cleanup_match_db(match.match_id),
+                    _send_match_over_clip(),
+                    *(MediaService.get_user_avatar_bytes(bot, uid) for uid in avatar_ids),
+                )
                 try:
-                    await MediaService.send_video_or_animation(
-                        bot, match.group_chat_id, "match_over", f"🏁 <b>MATCH OVER!</b>"
-                    )
                     from game_engine.scoreboard_image import ScoreboardImageGenerator
                     from bot.keyboards.game_keyboards import get_match_end_keyboard
-                    avatar_ids = (
-                        [int(p["user_id"]) for p in list(match.solo_player_stats.values())[:4]]
-                        if match.is_solo_rotation and match.solo_player_stats
-                        else [match.player1_id, match.player2_id]
-                    )
-                    av_list = await asyncio.gather(*(MediaService.get_user_avatar_bytes(bot, uid) for uid in avatar_ids))
                     avatars_map = dict(zip(avatar_ids, av_list))
                     card_bytes = await asyncio.to_thread(ScoreboardImageGenerator.render_match_card, match, avatars_map)
                     await MediaService.send_generated_image(
@@ -829,6 +881,11 @@ class GameService:
                         await bot.send_message(chat_id=match.group_chat_id, text=summary_text, parse_mode="HTML")
                     except Exception:
                         pass
+            else:
+                await asyncio.gather(
+                    StatsService.update_match_stats(match),
+                    cls.cleanup_match_db(match.match_id),
+                )
 
             # If this is part of a solo tournament, progress tournament automatically!
             if match.tournament_id:
@@ -836,7 +893,7 @@ class GameService:
 
             return True, "Match completed!"
 
-        # 4. Check if Innings Break occurred
+        # 5. Check if Innings Break occurred -> keep order: break banner BEFORE next bowler prompt!
         if match.current_innings != old_innings:
             bat_tag = format_user_tag(match.current_batsman_id, match.current_batsman_username)
             bowl_tag = format_user_tag(match.current_bowler_id, match.current_bowler_username)

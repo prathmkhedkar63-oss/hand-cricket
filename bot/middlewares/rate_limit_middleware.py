@@ -53,13 +53,13 @@ class RateLimitMiddleware(BaseMiddleware):
             uid = user.id
             self._prune_stale(now)
 
-            # Exempt single-digit gameplay moves (0-6) from flood mute (keep 0.25s debounce)
+            # Exempt single-digit gameplay moves (0-6) from flood mute (keep 0.12s debounce for fast play)
             is_gameplay_num = (
                 isinstance(event, Message)
                 and event.text is not None
                 and event.text.strip() in {"0", "1", "2", "3", "4", "5", "6"}
             )
-            min_gap = 0.25 if is_gameplay_num else self.limit_seconds
+            min_gap = 0.12 if is_gameplay_num else self.limit_seconds
 
             # 1. Check active flood mute
             if not is_gameplay_num:

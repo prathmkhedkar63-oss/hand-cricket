@@ -22,6 +22,7 @@ class MediaService:
     """
     _file_id_cache: Dict[str, str] = {}
     _video_file_id_cache: Dict[str, str] = {}
+    _video_path_cache: Dict[str, Optional[Path]] = {}
     _avatar_cache: "OrderedDict[int, Tuple[float, bytes]]" = OrderedDict()
     MAX_AVATAR_CACHE: int = 24
     AVATAR_TTL_SECONDS: int = 900  # 15 minutes
@@ -78,9 +79,9 @@ class MediaService:
 
             from PIL import Image
             with Image.open(io.BytesIO(raw)) as im:
-                rgb = im.convert("RGB").resize((80, 80), Image.Resampling.LANCZOS)
+                rgb = im.convert("RGB").resize((80, 80), Image.Resampling.BILINEAR)
                 out = io.BytesIO()
-                rgb.save(out, format="JPEG", quality=75, optimize=True)
+                rgb.save(out, format="JPEG", quality=75, optimize=False)
                 thumb = out.getvalue()
                 out.close()
                 rgb.close()
@@ -241,10 +242,14 @@ class MediaService:
 
     @classmethod
     def _resolve_video_path(cls, filename: str) -> Optional[Path]:
+        if filename in cls._video_path_cache:
+            return cls._video_path_cache[filename]
         for base in (VIDEOS_DIR, ROOT_DIR):
             candidate = base / filename
             if candidate.exists():
+                cls._video_path_cache[filename] = candidate
                 return candidate
+        cls._video_path_cache[filename] = None
         return None
 
     @classmethod
@@ -262,7 +267,10 @@ class MediaService:
         Caches Telegram file_id per filename for zero-bandwidth reuse.
         """
         candidates = cls.VIDEOS.get(video_key, [])
-        available = [(name, cls._resolve_video_path(name)) for name in candidates]
+        available = [
+            (name, None if name in cls._video_file_id_cache else cls._resolve_video_path(name))
+            for name in candidates
+        ]
         available = [(name, path) for name, path in available if cls._video_file_id_cache.get(name) or path]
 
         if available:

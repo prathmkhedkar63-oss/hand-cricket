@@ -2,6 +2,7 @@ import logging
 from aiogram import Bot, Dispatcher
 from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats
 from config.settings import settings
 from bot.middlewares.auth_middleware import AuthMiddleware
@@ -10,8 +11,10 @@ from bot.middlewares.rate_limit_middleware import RateLimitMiddleware
 logger = logging.getLogger("bot_instance")
 
 def create_bot() -> Bot:
+    session = AiohttpSession(limit=24)
     return Bot(
         token=settings.BOT_TOKEN,
+        session=session,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML)
     )
 
@@ -103,9 +106,12 @@ async def setup_bot_commands(bot: Bot):
     ]
 
     try:
-        await bot.set_my_commands(default_commands, scope=BotCommandScopeDefault())
-        await bot.set_my_commands(private_commands, scope=BotCommandScopeAllPrivateChats())
-        await bot.set_my_commands(group_commands, scope=BotCommandScopeAllGroupChats())
+        import asyncio
+        await asyncio.gather(
+            bot.set_my_commands(default_commands, scope=BotCommandScopeDefault()),
+            bot.set_my_commands(private_commands, scope=BotCommandScopeAllPrivateChats()),
+            bot.set_my_commands(group_commands, scope=BotCommandScopeAllGroupChats()),
+        )
         logger.info("Telegram native command lists successfully registered.")
     except Exception as e:
         logger.warning(f"Could not register Telegram bot commands: {e}")

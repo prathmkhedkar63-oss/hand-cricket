@@ -79,15 +79,15 @@ def _clean_name(name: str, limit: int = 16) -> str:
 
 
 def _to_jpeg_bytes(img: Image.Image, quality: int = 80) -> bytes:
-    """Encode image to compact JPEG (<80 KB) purely in memory and close buffers immediately."""
+    """Encode image to compact JPEG (<62 KB) purely in memory and close buffers immediately."""
     rgb = img.convert("RGB")
     try:
         with io.BytesIO() as buf:
-            rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+            rgb.save(buf, format="JPEG", quality=quality, optimize=False)
             data = buf.getvalue()
-        if len(data) > 78 * 1024 and quality > 68:
+        if len(data) > 62 * 1024 and quality > 68:
             with io.BytesIO() as buf2:
-                rgb.save(buf2, format="JPEG", quality=70, optimize=True)
+                rgb.save(buf2, format="JPEG", quality=68, optimize=False)
                 data = buf2.getvalue()
         return data
     finally:

@@ -50,27 +50,16 @@ async def on_private_typed_input(message: Message, bot: Bot):
         return
 
     if bowl_match:
-        from game_engine.bot_ai import BotPsychologyEngine
-        is_vs_bot = (bowl_match.current_batsman_id == BotPsychologyEngine.BOT_USER_ID)
-        await GameService.react_positive(message)
-        if is_vs_bot:
-            await message.reply(
-                f"🔒 Bowled <b>{number}</b> — @HandCricketAI batting...",
-                parse_mode="HTML"
-            )
-        success, msg = await GameService.handle_bowler_delivery(bowl_match.match_id, user_id, number, bot)
-        if success and not is_vs_bot:
-            await message.reply(
-                f"🔒 Bowled <b>{number}</b>! Waiting for <b>{bowl_match.current_batsman_username.lstrip('@')}</b> to bat.",
-                parse_mode="HTML"
-            )
-        elif not success:
+        success, msg = await GameService.handle_bowler_delivery(
+            bowl_match.match_id, user_id, number, bot, source_message=message
+        )
+        if not success:
             await message.reply(f"⚠️ {msg}")
     else:
-        success, msg = await GameService.handle_batsman_shot(dm_bat_match.match_id, user_id, number, bot)
-        if success:
-            await GameService.react_positive(message)
-        else:
+        success, msg = await GameService.handle_batsman_shot(
+            dm_bat_match.match_id, user_id, number, bot, source_message=message
+        )
+        if not success:
             await message.reply(f"⚠️ {msg}")
 
 # 2. GROUP CHAT TYPED INPUT (Batsman typing in group)
@@ -133,8 +122,8 @@ async def on_group_typed_input(message: Message, bot: Bot):
         GameService.track_transient(target_match.match_id, chat_id, err_msg)
         return
 
-    success, msg = await GameService.handle_batsman_shot(target_match.match_id, user_id, number, bot)
-    if success:
-        await GameService.react_positive(message)
-    else:
+    success, msg = await GameService.handle_batsman_shot(
+        target_match.match_id, user_id, number, bot, source_message=message
+    )
+    if not success:
         await message.reply(f"⚠️ {msg}")

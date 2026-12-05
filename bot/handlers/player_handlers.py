@@ -730,16 +730,17 @@ async def cmd_challenge_bot(message: Message, bot: Bot):
     user = message.from_user
     username = resolve_player_name(user)
 
-    try:
-        await bot.send_chat_action(chat_id=user.id, action="typing")
-    except Exception:
-        bot_uname = GameService._get_bot_username(bot).lstrip("@")
-        await message.answer(
-            f"❌ Please start me in DM first (https://t.me/{bot_uname}) so I can send your secret bowling turns!",
-            parse_mode="HTML"
-        )
-        return
     is_group = message.chat.type in ["group", "supergroup"]
+    if is_group:
+        try:
+            await bot.send_chat_action(chat_id=user.id, action="typing")
+        except Exception:
+            bot_uname = GameService._get_bot_username(bot).lstrip("@")
+            await message.answer(
+                f"❌ Please start me in DM first (https://t.me/{bot_uname}) so I can send your secret bowling turns!",
+                parse_mode="HTML"
+            )
+            return
 
     if is_group and await has_active_group_session(chat_id):
         await message.answer("⚠️ A tournament or match is already active in this group! Use /cancel first.")
@@ -1109,21 +1110,28 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
         return
 
     if action == "profile":
-        await _show_or_edit(callback, await _build_profile_text(user.id), reply_markup=get_profile_keyboard("profile"))
-        await callback.answer()
+        await asyncio.gather(
+            callback.answer(),
+            _show_or_edit(callback, await _build_profile_text(user.id), reply_markup=get_profile_keyboard("profile")),
+        )
         return
 
     if action == "stats":
-        await _show_or_edit(callback, await _build_stats_text(user.id), reply_markup=get_profile_keyboard("stats"))
-        await callback.answer()
+        await asyncio.gather(
+            callback.answer(),
+            _show_or_edit(callback, await _build_stats_text(user.id), reply_markup=get_profile_keyboard("stats")),
+        )
         return
 
     if action == "history":
-        await _show_or_edit(callback, await _build_history_text(user.id), reply_markup=get_profile_keyboard("history"))
-        await callback.answer()
+        await asyncio.gather(
+            callback.answer(),
+            _show_or_edit(callback, await _build_history_text(user.id), reply_markup=get_profile_keyboard("history")),
+        )
         return
 
     if action == "card":
+        await callback.answer("🃏 Generating card...")
         from game_engine.scoreboard_image import ScoreboardImageGenerator
         from bot.services.media_service import MediaService
         await StatsService.get_or_create_user(user.id, user.username, user.full_name or user.first_name or "")
@@ -1132,7 +1140,6 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
         card_bytes = await asyncio.to_thread(ScoreboardImageGenerator.render_player_card, user.id, username, stats, av)
         caption = f"🃏 <b>CAREER CARD • {format_user_tag(user.id, username)}</b>"
         await MediaService.send_generated_image(bot, chat.id, card_bytes, f"card_{user.id}.jpg", caption, reply_markup=get_profile_keyboard("card"))
-        await callback.answer()
         return
 
     if action == "toss":

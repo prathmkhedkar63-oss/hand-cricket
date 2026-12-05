@@ -57,6 +57,7 @@ async def run_bot(bot: Bot, dp):
     await SoloTournamentService.recover_active_countdowns(bot)
 
     webhook_url = settings.resolve_webhook_url()
+    used_updates = dp.resolve_used_update_types()
     if webhook_url:
         secret = settings.resolve_webhook_secret()
         app.state.webhook_secret = secret
@@ -64,7 +65,12 @@ async def run_bot(bot: Bot, dp):
         registered = False
         for attempt in range(1, 4):
             try:
-                await bot.set_webhook(url=webhook_url, secret_token=secret, drop_pending_updates=False)
+                await bot.set_webhook(
+                    url=webhook_url,
+                    secret_token=secret,
+                    allowed_updates=used_updates,
+                    drop_pending_updates=False,
+                )
                 app.state.webhook_enabled = True
                 registered = True
                 logger.info(f"Telegram Webhook enabled: {webhook_url}")
@@ -82,7 +88,7 @@ async def run_bot(bot: Bot, dp):
     except Exception:
         pass
     logger.info("Starting Telegram Bot Polling...")
-    await dp.start_polling(bot)
+    await dp.start_polling(bot, allowed_updates=used_updates)
 
 async def keep_alive_worker():
     """

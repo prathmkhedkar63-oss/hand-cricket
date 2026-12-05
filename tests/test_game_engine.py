@@ -959,3 +959,57 @@ def test_ram_optimization_cache_eviction_and_pruning(tmp_path):
     )
     assert cfg.backlog == 64
     assert cfg.limit_concurrency == 32
+
+
+@pytest.mark.asyncio
+async def test_fast_concurrent_gameplay_and_cached_media_paths():
+    import asyncio
+    import time
+    import uuid
+    from unittest.mock import AsyncMock, MagicMock
+    from bot.services.game_service import GameService
+    from bot.services.media_service import MediaService
+
+    # 1. Resolved video paths stay cached in _video_path_cache across calls
+    MediaService._video_path_cache.pop("six.mp4", None)
+    resolved = MediaService._resolve_video_path("six.mp4")
+    assert resolved is not None and "six.mp4" in MediaService._video_path_cache
+
+    # 2. prompt_bowler dispatches DM, stale prompt delete & group clip concurrently
+    async def slow_call(*args, **kwargs):
+        await asyncio.sleep(0.04)
+        return MagicMock(message_id=901, animation=MagicMock(file_id="fid_test"))
+
+    mock_bot = MagicMock()
+    mock_bot.send_message = AsyncMock(side_effect=slow_call)
+    mock_bot.send_animation = AsyncMock(side_effect=slow_call)
+    mock_bot.delete_message = AsyncMock(side_effect=slow_call)
+    mock_bot._me = MagicMock(username="TestCricketBot")
+
+    m = GameEngine.create_match(f"m_fast_{uuid.uuid4().hex[:5]}", 701, "FastBat", 702, "FastBowl", group_chat_id=-100555666)
+    GameService.active_matches[m.match_id] = m
+    GameService._last_prompt_msg_id[m.match_id] = 888
+    try:
+        t0 = time.perf_counter()
+        await GameService.prompt_bowler(m, mock_bot)
+        elapsed = time.perf_counter() - t0
+        # 3 sequential 40ms calls would take >=0.12s; concurrent dispatch settles in ~0.04s
+        assert elapsed < 0.095
+        mock_bot.send_message.assert_awaited_once()
+        mock_bot.delete_message.assert_awaited_once()
+
+        # 3. handle_bowler_delivery concurrently sends DM reaction/reply & group prompt
+        dm_msg = MagicMock()
+        dm_msg.reply = AsyncMock(side_effect=slow_call)
+        dm_msg.react = AsyncMock(side_effect=slow_call)
+        GameService._transient_msgs[m.match_id] = [(-100555666, 777)]
+
+        t1 = time.perf_counter()
+        ok, _ = await GameService.handle_bowler_delivery(m.match_id, 702, 4, mock_bot, source_message=dm_msg)
+        elapsed_bowl = time.perf_counter() - t1
+        assert ok is True
+        assert elapsed_bowl < 0.095
+        dm_msg.react.assert_awaited_once()
+        dm_msg.reply.assert_awaited_once()
+    finally:
+        GameService.cleanup_match_cache(m.match_id)
