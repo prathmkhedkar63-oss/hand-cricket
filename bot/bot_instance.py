@@ -20,10 +20,10 @@ def create_bot() -> Bot:
 
 def create_dispatcher() -> Dispatcher:
     dp = Dispatcher()
-    # Middlewares (zero cooldown on inline buttons so fast UI clicks never show "Please slow down!")
+    # Middlewares: strict flood spam protection across messages & buttons, 0ms normal button delay
     dp.message.middleware(RateLimitMiddleware())
     dp.callback_query.middleware(
-        RateLimitMiddleware(limit_seconds=0.0, flood_count=25, flood_window=5.0, mute_seconds=5.0)
+        RateLimitMiddleware(limit_seconds=0.0, flood_count=12, flood_window=5.0, mute_seconds=10.0)
     )
     dp.update.middleware(AuthMiddleware())
     return dp

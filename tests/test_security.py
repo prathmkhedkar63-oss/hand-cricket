@@ -85,6 +85,7 @@ async def test_rate_limit_anti_spam_and_pruning():
     assert len(rl.user_last_action) < 10
 
     # Verify dispatcher callback_query middleware never throttles rapid button clicks with "Please slow down!"
+    # yet still triggers flood spam mute on >=12 rapid clicks in 5s
     from aiogram.types import CallbackQuery
     from bot.bot_instance import create_dispatcher
     dp = create_dispatcher()
@@ -96,6 +97,39 @@ async def test_rate_limit_anti_spam_and_pruning():
         res_cb = await cb_rl(fast_handler, cb, {"event_from_user": MagicMock(id=777888)})
         assert res_cb == "ok"
         cb.answer.assert_not_awaited()
+
+    cb11 = MagicMock(spec=CallbackQuery)
+    cb11.answer = AsyncMock()
+    assert await cb_rl(fast_handler, cb11, {"event_from_user": MagicMock(id=777888)}) == "ok"
+
+    cb12 = MagicMock(spec=CallbackQuery)
+    cb12.answer = AsyncMock()
+    assert await cb_rl(fast_handler, cb12, {"event_from_user": MagicMock(id=777888)}) is None
+    assert 777888 in cb_rl.muted_until
+    cb12.answer.assert_awaited_once()
+    assert "Spam detected" in cb12.answer.call_args[0][0]
+
+    # Verify heavy command cooldown (/score) & extreme digit flood spam cap (16 digits in 5s)
+    from aiogram.types import Message
+    msg_rl = RateLimitMiddleware(limit_seconds=0.0, flood_count=8, flood_window=5.0, mute_seconds=10.0, heavy_cmd_cooldown=2.0)
+    cmd1 = MagicMock(spec=Message, text="/score")
+    cmd1.reply = AsyncMock()
+    assert await msg_rl(fast_handler, cmd1, {"event_from_user": MagicMock(id=99100)}) == "ok"
+    cmd2 = MagicMock(spec=Message, text="/score")
+    cmd2.reply = AsyncMock()
+    assert await msg_rl(fast_handler, cmd2, {"event_from_user": MagicMock(id=99100)}) is None
+    cmd2.reply.assert_awaited_once()
+
+    digit_rl = RateLimitMiddleware(limit_seconds=0.0, flood_count=8, flood_window=5.0, mute_seconds=10.0)
+    for idx in range(15):
+        dm = MagicMock(spec=Message, text="6")
+        dm.reply = AsyncMock()
+        assert await digit_rl(fast_handler, dm, {"event_from_user": MagicMock(id=99200)}) == "ok"
+    dm16 = MagicMock(spec=Message, text="6")
+    dm16.reply = AsyncMock()
+    assert await digit_rl(fast_handler, dm16, {"event_from_user": MagicMock(id=99200)}) is None
+    assert 99200 in digit_rl.muted_until
+    dm16.reply.assert_awaited_once()
 
 
 @pytest.mark.asyncio

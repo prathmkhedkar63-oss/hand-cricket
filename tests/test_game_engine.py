@@ -334,7 +334,11 @@ async def test_dynamic_scoreboard_images_and_db_auto_cleanup():
 
     over_bytes = ScoreboardImageGenerator.render_over_card(match, match.first_innings)
     assert over_bytes.startswith(b"\xff\xd8\xff")
-    assert len(over_bytes) < 65 * 1024
+    assert len(over_bytes) < 220 * 1024
+    import io
+    from PIL import Image, ImageFont
+    with Image.open(io.BytesIO(over_bytes)) as over_im:
+        assert over_im.width >= 1280
 
     live_bytes = ScoreboardImageGenerator.render_over_card(
         match, match.first_innings, title_override="LIVE SCORECARD • INN 1"
@@ -343,7 +347,6 @@ async def test_dynamic_scoreboard_images_and_db_auto_cleanup():
 
     # Verify bitmap font fallback never crashes on anchor alignment
     from unittest.mock import patch
-    from PIL import ImageFont
     with patch("game_engine.scoreboard_image._load_font", return_value=ImageFont.load_default()):
         bm_over = ScoreboardImageGenerator.render_over_card(match, match.first_innings)
         assert bm_over.startswith(b"\xff\xd8\xff")
@@ -356,7 +359,7 @@ async def test_dynamic_scoreboard_images_and_db_auto_cleanup():
 
     match_bytes = ScoreboardImageGenerator.render_match_card(match)
     assert match_bytes.startswith(b"\xff\xd8\xff")
-    assert len(match_bytes) < 65 * 1024
+    assert len(match_bytes) < 220 * 1024
 
     # Verify DB auto-cleanup removes ball_history for completed match
     history = await db.load("ball_history")
@@ -597,7 +600,7 @@ async def test_broadcast_image_cards_avatar_cache_and_cleanup():
     )
     for jpg in (vs_jpg, match_jpg, squads_jpg, champ_jpg, ms_jpg, podium_jpg):
         assert jpg.startswith(b"\xff\xd8\xff")
-        assert len(jpg) < 85 * 1024
+        assert len(jpg) < 220 * 1024
 
     # 3. Multi-player Solo Rotation card (>2 players)
     m_solo = GameEngine.create_solo_rotation_match(
@@ -642,7 +645,13 @@ async def test_broadcast_image_cards_avatar_cache_and_cleanup():
         lobby_jpg = ScoreboardImageGenerator.render_solo_lobby_card("Solo Cup #a92c")
         for themed_jpg in (toss_jpg, legend_jpg, elite_jpg, over_jpg, lobby_jpg):
             assert themed_jpg.startswith(b"\xff\xd8\xff")
-            assert len(themed_jpg) < 85 * 1024
+            assert len(themed_jpg) < 220 * 1024
+        import io as _io
+        from PIL import Image as _PILImage
+        with _PILImage.open(_io.BytesIO(legend_jpg)) as p_im:
+            assert p_im.width >= 840 and p_im.height >= 1092
+        with _PILImage.open(_io.BytesIO(over_jpg)) as o_im:
+            assert o_im.width >= 1280
         for tpl_name in ("crimson_clash", "royal_gold", "vs_clash", "ember_surge", "cyber_cyan", "card_neon_portrait", "card_elite_violet", "card_legend_gold"):
             raw_tpl = _load_template_bytes(tpl_name)
             assert raw_tpl is not None and len(raw_tpl) < 40 * 1024
