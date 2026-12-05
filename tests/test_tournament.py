@@ -476,3 +476,122 @@ async def test_team_match_live_roster_names_toss_and_one_tap_appoint():
             d = await db.load(tbl)
             d.pop(t_id, None)
             await db.save(tbl, d)
+
+
+@pytest.mark.asyncio
+async def test_host_bugs_and_solo_countdown_recovery_fixes():
+    import uuid
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from bot.services.host_tournament_service import HostTournamentService
+    from bot.services.solo_tournament_service import SoloTournamentService
+    from bot.services.tournament_service import TournamentService
+    from bot.services.game_service import GameService
+    from bot.handlers.host_handlers import _apply_appointment, on_host_callback
+    from game_engine.models import MatchStatus
+
+    host_uid = 880011
+    t_id = f"ht_reg_{uuid.uuid4().hex[:6]}"
+    solo_tid = f"solo_rec_{uuid.uuid4().hex[:6]}"
+    match_id = f"hm_rec_{uuid.uuid4().hex[:6]}"
+    mock_bot = MagicMock()
+    mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=301))
+    mock_bot.send_animation = AsyncMock(return_value=MagicMock(message_id=302, animation=MagicMock(file_id="fid")))
+    mock_bot.delete_message = AsyncMock()
+    mock_bot._me = MagicMock(username="TestBot")
+
+    try:
+        # 1. assign_host merges tournaments instead of overwriting previous entries or "*"
+        await HostTournamentService.assign_host(host_uid, "MultiHost", ["t_alpha"], assigned_by=1)
+        await HostTournamentService.assign_host(host_uid, "MultiHost", [t_id], assigned_by=1)
+        hosts = await db.load("hosts")
+        assert set(hosts[str(host_uid)]["assigned_tournaments"]) == {"t_alpha", t_id}
+
+        # Wildcard host stays wildcard even when assigned another tournament
+        await HostTournamentService.assign_host(host_uid, "MultiHost", ["*"], assigned_by=1)
+        await HostTournamentService.assign_host(host_uid, "MultiHost", ["t_gamma"], assigned_by=1)
+        hosts = await db.load("hosts")
+        assert hosts[str(host_uid)]["assigned_tournaments"] == ["*"]
+
+        # 2. set_captain enforces MAX_TEAM_SIZE and clears opposite team & captain slot
+        await TournamentService.create_tournament(t_id, "Fix Cup", "desc", "host", -100777888, host_uid, host_id=host_uid)
+        for i in range(11):
+            ok, _ = await HostTournamentService.manage_teams(t_id, "Team A", "add", 1000 + i, f"A{i}")
+            assert ok
+        ok_cap, cap_msg = await HostTournamentService.set_captain(t_id, "Team A", 2999, "OverflowCap")
+        assert ok_cap is False and "maximum 11 players" in cap_msg.lower()
+
+        await HostTournamentService.manage_teams(t_id, "Team B", "add", 3001, "CapSwap")
+        await HostTournamentService.set_captain(t_id, "Team B", 3001, "CapSwap")
+        ok_swap, _ = await HostTournamentService.set_captain(t_id, "Team A", 1000, "A0")
+        assert ok_swap is True
+        await HostTournamentService.manage_teams(t_id, "Team A", "remove", 1010, "A10")
+        ok_move, _ = await HostTournamentService.set_captain(t_id, "Team A", 3001, "CapSwap")
+        assert ok_move is True
+        teams_data = await HostTournamentService.get_teams(t_id)
+        assert all(p["user_id"] != 3001 for p in teams_data["Team B"])
+        assert teams_data["captains"].get("Team B") is None
+
+        # 3. _apply_appointment prompts bowler when role=="batsman" and pending_bowler_number is None
+        m = await GameService.start_new_match(
+            match_id=match_id,
+            player1_id=1000,
+            player1_username="A0",
+            player2_id=3001,
+            player2_username="CapSwap",
+            group_chat_id=-100777888,
+            bot=mock_bot,
+            tournament_id=t_id,
+        )
+        m.pending_bowler_number = None
+        with patch.object(GameService, "prompt_bowler", AsyncMock()) as p_bowl, \
+             patch.object(GameService, "prompt_batsman_in_group", AsyncMock()) as p_bat:
+            await _apply_appointment(m, 1001, "A1", "batsman", mock_bot)
+            p_bowl.assert_awaited_once()
+            p_bat.assert_not_awaited()
+            assert m.first_innings.batsman_id == 1001
+
+        # 4. host:pause_match, host:resume_match, host:end_match, host:finish_tourn work cleanly
+        for act in ("pause_match", "resume_match", "end_match", "finish_tourn"):
+            cb = MagicMock()
+            cb.from_user = MagicMock(id=host_uid, username="MultiHost")
+            cb.data = f"host:{act}:{t_id}"
+            cb.message = MagicMock(chat=MagicMock(id=-100777888, type="supergroup"), reply=AsyncMock())
+            cb.answer = AsyncMock()
+            await on_host_callback(cb, mock_bot)
+
+        assert match_id not in GameService.active_matches
+        saved_m = await db.get("matches", match_id)
+        assert saved_m["status"] == MatchStatus.COMPLETED.value
+        saved_t = await db.get("tournaments", t_id)
+        assert saved_t["status"] == "completed"
+
+        # 5. SoloTournamentService recovers countdown_end_time=None without TypeError and caps caption length
+        tournaments = await db.load("tournaments")
+        tournaments[solo_tid] = {
+            "tournament_id": solo_tid,
+            "name": "<Evil Cup & More>",
+            "mode": "solo",
+            "status": "countdown",
+            "group_chat_id": -100777999,
+            "countdown_end_time": None,
+        }
+        await db.save("tournaments", tournaments)
+        with patch.object(SoloTournamentService, "_launch_solo_tournament", AsyncMock()) as launch_mock:
+            await SoloTournamentService.recover_active_countdowns(mock_bot)
+            launch_mock.assert_any_await(solo_tid, mock_bot)
+
+        many_parts = [{"user_id": 5000 + i, "username": f"LongPlayerName_{i:02d}_XYZ"} for i in range(50)]
+        cap = SoloTournamentService.build_countdown_caption(tournaments[solo_tid], many_parts, 45)
+        assert len(cap) <= 1024
+        assert "&lt;Evil Cup &amp; More&gt;" in cap
+        assert "more player" in cap
+    finally:
+        GameService.cleanup_match_cache(match_id)
+        for tbl in ("tournaments", "teams", "hosts", "matches"):
+            d = await db.load(tbl)
+            if isinstance(d, dict):
+                d.pop(t_id, None)
+                d.pop(solo_tid, None)
+                d.pop(str(host_uid), None)
+                d.pop(match_id, None)
+                await db.save(tbl, d)

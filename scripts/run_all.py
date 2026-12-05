@@ -14,7 +14,6 @@ import logging
 import os
 import sys
 import time
-import httpx
 import uvicorn
 from aiogram import Bot
 from config.settings import settings
@@ -47,6 +46,10 @@ async def run_fastapi():
 
 async def run_bot(bot: Bot, dp):
     logger.info("Initializing Hand Cricket Bot...")
+    try:
+        await bot.me()
+    except Exception:
+        pass
     # Register native Telegram command list popups
     from bot.bot_instance import setup_bot_commands
     await setup_bot_commands(bot)
@@ -108,10 +111,13 @@ async def keep_alive_worker():
 
     await asyncio.sleep(30)
     logger.info(f"Keep-alive pinger enabled for: {url}")
+    import aiohttp
+    timeout = aiohttp.ClientTimeout(total=10.0)
     while True:
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                await client.get(url)
+            async with aiohttp.ClientSession(timeout=timeout) as client:
+                async with client.get(url):
+                    pass
         except Exception as e:
             logger.debug(f"Keep-alive ping failed: {e}")
         await asyncio.sleep(600)  # Every 10 minutes (keeps Render free tier awake)
@@ -137,7 +143,7 @@ async def memory_cleanup_worker():
             now = time.time()
             MediaService.prune_caches(force_gc=False)
             db.evict_cold_caches()
-            db.evict_idle_caches(1800.0)
+            db.evict_idle_caches(300.0)
             RateLimitMiddleware.prune_all(now)
             SoloTournamentService.prune_stale(3600.0)
 
@@ -171,6 +177,8 @@ async def main():
     app.state.webhook_secret = settings.resolve_webhook_secret()
     app.state.webhook_enabled = bool(settings.resolve_webhook_url())
     _trim_process_memory()
+    # Freeze permanent startup module/schema objects so Gen-2 GC sweeps skip ~200k framework objects
+    gc.freeze()
 
     # 3. Concurrently run FastAPI Admin API, Aiogram Bot, Keep-Alive Pinger, and Periodic RAM Cleanup
     from bot.services.game_service import GameService

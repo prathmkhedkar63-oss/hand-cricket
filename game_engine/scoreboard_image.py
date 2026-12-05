@@ -206,8 +206,9 @@ def _load_template_bytes(theme: str) -> Optional[bytes]:
     return None
 
 
-def _draw_gradient_bg(width: int, height: int, theme: str = "cyber_cyan") -> Image.Image:
-    """Opens the themed pre-baked stadium backdrop in RGBA for smoked-glass compositing."""
+@lru_cache(maxsize=2)
+def _cached_bg_surface(width: int, height: int, theme: str) -> Image.Image:
+    """Decodes and caches up to 2 sized RGBA backdrops so repeated cards skip JPEG decode."""
     raw = _load_template_bytes(theme)
     if raw:
         try:
@@ -222,6 +223,64 @@ def _draw_gradient_bg(width: int, height: int, theme: str = "cyber_cyan") -> Ima
     return bg
 
 
+def _draw_gradient_bg(width: int, height: int, theme: str = "cyber_cyan") -> Image.Image:
+    """Returns a fresh copy of the cached RGBA backdrop for smoked-glass compositing."""
+    return _cached_bg_surface(width, height, theme).copy()
+
+
+@lru_cache(maxsize=1)
+def _sheen_ramp_strip() -> Image.Image:
+    """Precomputed 1x64 exponential Liquid Glass vertical sheen ramp (replaces Python line loops)."""
+    strip = Image.new("RGBA", (1, 64), (0, 0, 0, 0))
+    px = strip.load()
+    for y in range(64):
+        t = 1.0 - (y / 64.0)
+        a = int(38 * (t ** 2.15))
+        px[0, y] = (255, 255, 255, a)
+    return strip
+
+
+@lru_cache(maxsize=24)
+def _card_box_mask(bw: int, bh: int, radius: int, inset: int = 0) -> Image.Image:
+    """Caches rounded-rectangle alpha masks for frequent card & stat-tile dimensions."""
+    mask = Image.new("L", (bw, bh), 0)
+    if bw > inset * 2 + 2 and bh > inset * 2 + 2:
+        ImageDraw.Draw(mask).rounded_rectangle(
+            [inset, inset, bw - 1 - inset, bh - 1 - inset],
+            radius=max(3, radius - inset),
+            fill=255,
+        )
+    return mask
+
+
+@lru_cache(maxsize=16)
+def _card_shadow_patch(bw: int, bh: int, squircle_r: int, pad: int, dy: int) -> Image.Image:
+    """Caches Gaussian elevation drop shadows for identical card dimensions."""
+    sw, sh_h = bw + pad * 2, bh + pad * 2
+    tiny_sh = Image.new("RGBA", (max(8, sw // 3), max(8, sh_h // 3)), (0, 0, 0, 0))
+    try:
+        tsd = ImageDraw.Draw(tiny_sh)
+        tsd.rounded_rectangle(
+            [pad // 3, (pad + dy) // 3, (sw - pad) // 3, (sh_h - pad + dy + 1) // 3],
+            radius=max(3, squircle_r // 3),
+            fill=(0, 3, 12, 92),
+        )
+        blurred = tiny_sh.filter(ImageFilter.GaussianBlur(radius=4))
+        try:
+            return blurred.resize((sw, sh_h), Image.Resampling.BILINEAR)
+        finally:
+            blurred.close()
+    finally:
+        tiny_sh.close()
+
+
+def clear_render_caches() -> None:
+    """Frees cached PIL backdrop surfaces, masks, and shadow buffers on idle cleanup."""
+    _cached_bg_surface.cache_clear()
+    _card_box_mask.cache_clear()
+    _card_shadow_patch.cache_clear()
+
+
 def _apply_frosted_glass_backdrop(
     base_img: Image.Image,
     x1: int,
@@ -232,7 +291,7 @@ def _apply_frosted_glass_backdrop(
     tint_rgb: Tuple[int, int, int],
     glass_alpha: int,
 ):
-    """Applies silky iOS-style frosted lens blur with luminous color pass-through inside rounded glass."""
+    """Applies silky iOS-style frosted lens blur with tinting & mist computed at 1/3 scale for low CPU/RAM."""
     rx1, ry1 = max(0, x1), max(0, y1)
     rx2, ry2 = min(base_img.width, x1 + bw), min(base_img.height, y1 + bh)
     if rx2 <= rx1 + 4 or ry2 <= ry1 + 4:
@@ -240,40 +299,32 @@ def _apply_frosted_glass_backdrop(
     crop = base_img.crop((rx1, ry1, rx2, ry2))
     try:
         cw, ch = crop.size
-        # Downsample 3x + smooth Gaussian diffusion creates crystal-clear Apple Liquid Glass refraction fast
-        tiny = crop.resize((max(6, cw // 3), max(6, ch // 3)), Image.Resampling.BILINEAR)
+        tw, th = max(6, cw // 3), max(6, ch // 3)
+        tiny = crop.resize((tw, th), Image.Resampling.BILINEAR)
         try:
             blurred = tiny.filter(ImageFilter.GaussianBlur(radius=3))
             vibrant = ImageEnhance.Color(blurred).enhance(1.18)
             blurred.close()
             lifted = ImageEnhance.Brightness(vibrant).enhance(1.24)
             vibrant.close()
-            frosted = lifted.resize((cw, ch), Image.Resampling.BILINEAR)
-            lifted.close()
-        finally:
-            tiny.close()
-        try:
-            # Light-touch dark scrim + airy glass sheen so stadium lighting radiates clearly through the lens
-            scrim = Image.new("RGBA", (cw, ch), (*tint_rgb, min(72, glass_alpha)))
-            mist = Image.new("RGBA", (cw, ch), (255, 255, 255, 10))
+            scrim_sm = Image.new("RGBA", (tw, th), (*tint_rgb, min(72, glass_alpha)))
+            mist_sm = Image.new("RGBA", (tw, th), (255, 255, 255, 10))
             try:
-                composited = Image.alpha_composite(frosted, scrim)
-                final_glass = Image.alpha_composite(composited, mist)
-                composited.close()
+                comp_sm = Image.alpha_composite(lifted, scrim_sm)
+                final_sm = Image.alpha_composite(comp_sm, mist_sm)
+                comp_sm.close()
             finally:
-                scrim.close()
-                mist.close()
+                scrim_sm.close()
+                mist_sm.close()
+                lifted.close()
+            final_glass = final_sm.resize((cw, ch), Image.Resampling.BILINEAR)
+            final_sm.close()
             try:
-                mask = Image.new("L", (cw, ch), 0)
-                try:
-                    ImageDraw.Draw(mask).rounded_rectangle([0, 0, cw - 1, ch - 1], radius=max(4, radius), fill=255)
-                    base_img.paste(final_glass, (rx1, ry1), mask)
-                finally:
-                    mask.close()
+                base_img.paste(final_glass, (rx1, ry1), _card_box_mask(cw, ch, max(4, radius), inset=0))
             finally:
                 final_glass.close()
         finally:
-            frosted.close()
+            tiny.close()
     finally:
         crop.close()
 
@@ -298,22 +349,8 @@ def _draw_card_box(
 
     if shadow:
         pad = round(14 * s)
-        sw, sh_h = bw + pad * 2, bh + pad * 2
-        tiny_sh = Image.new("RGBA", (max(8, sw // 3), max(8, sh_h // 3)), (0, 0, 0, 0))
-        try:
-            tsd = ImageDraw.Draw(tiny_sh)
-            tsd.rounded_rectangle(
-                [pad // 3, (pad + round(5 * s)) // 3, (sw - pad) // 3, (sh_h - pad + round(6 * s)) // 3],
-                radius=max(3, squircle_r // 3),
-                fill=(0, 3, 12, 92),
-            )
-            soft_sh = tiny_sh.filter(ImageFilter.GaussianBlur(radius=4)).resize((sw, sh_h), Image.Resampling.BILINEAR)
-            try:
-                base_img.alpha_composite(soft_sh, dest=(max(0, x1 - pad), max(0, y1 - pad)))
-            finally:
-                soft_sh.close()
-        finally:
-            tiny_sh.close()
+        soft_sh = _card_shadow_patch(bw, bh, squircle_r, pad, round(5 * s))
+        base_img.alpha_composite(soft_sh, dest=(max(0, x1 - pad), max(0, y1 - pad)))
 
     # Physical 3D lower glass slab thickness lip (gives elevated depth below card)
     lip = max(2, round(3.5 * s))
@@ -329,23 +366,18 @@ def _draw_card_box(
     _apply_frosted_glass_backdrop(base_img, x1, y1, bw, bh, squircle_r, fill, glass_alpha)
 
     # Smooth exponential liquid top dome sheen + optical white-glass Fresnel rim
-    overlay = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+    sheen_h = min(max(2, bh - 3), max(8, int(bh * 0.56) - 2))
+    sheen_w = max(2, bw - 9)
+    clipped_sheen = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
     try:
-        od = ImageDraw.Draw(overlay)
-        sheen_max_y = max(16, int(bh * 0.56))
-        for sy in range(2, sheen_max_y):
-            t = 1.0 - (sy / sheen_max_y)
-            a = int(38 * (t ** 2.15))
-            if a > 0:
-                od.line([(4, sy), (bw - 5, sy)], fill=(255, 255, 255, a))
-
-        inner_mask = Image.new("L", (bw, bh), 0)
+        ramp = _sheen_ramp_strip().resize((sheen_w, sheen_h), Image.Resampling.BILINEAR)
+        raw_sheen = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
         try:
-            ImageDraw.Draw(inner_mask).rounded_rectangle([1, 1, bw - 2, bh - 2], radius=max(3, squircle_r - 1), fill=255)
-            clipped_sheen = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
-            clipped_sheen.paste(overlay, (0, 0), inner_mask)
+            raw_sheen.paste(ramp, (4, 2))
+            clipped_sheen.paste(raw_sheen, (0, 0), _card_box_mask(bw, bh, squircle_r, inset=1))
         finally:
-            inner_mask.close()
+            ramp.close()
+            raw_sheen.close()
 
         cd = ImageDraw.Draw(clipped_sheen)
         tint_edge = (min(255, (outline[0] + 255) // 2), min(255, (outline[1] + 255) // 2), min(255, (outline[2] + 255) // 2))
@@ -358,9 +390,8 @@ def _draw_card_box(
         cd.line([(arc_x1, round(s)), (arc_x2, round(s))], fill=(255, 255, 255, 205), width=max(1, round(1.2 * s)))
         cd.line([(arc_x1 + 8, bh - max(2, round(1.5 * s))), (arc_x2 - 8, bh - max(2, round(1.5 * s)))], fill=(255, 255, 255, 52), width=1)
         base_img.alpha_composite(clipped_sheen, dest=(max(0, x1), max(0, y1)))
-        clipped_sheen.close()
     finally:
-        overlay.close()
+        clipped_sheen.close()
 
 
 def _init_canvas(W: int, H: int, theme: str, scale: float) -> Tuple[Image.Image, _ScaledDraw]:

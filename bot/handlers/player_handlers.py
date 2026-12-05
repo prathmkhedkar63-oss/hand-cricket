@@ -1,4 +1,5 @@
 import asyncio
+import html
 import time
 import uuid
 import random
@@ -120,9 +121,12 @@ async def is_group_admin_or_super(bot: Bot, chat_id: int, user_id: int, username
 
 @router.message(Command("start"))
 async def cmd_start(message: Message, bot: Bot):
+    if not message.from_user:
+        return
     from bot.services.media_service import MediaService
     user = message.from_user
     username = resolve_player_name(user)
+    safe_username = html.escape(username)
     await StatsService.get_or_create_user(user.id, user.username, user.full_name or user.first_name or "")
 
     # In a group chat: Prevent double-start if a tournament/match is already active!
@@ -139,7 +143,7 @@ async def cmd_start(message: Message, bot: Bot):
         text = (
             f"🏏 <b>JPL CRICKET BOT</b>\n"
             f"──────────\n"
-            f"Welcome <b>{username}</b>! Pick a mode below:\n\n"
+            f"Welcome <b>{safe_username}</b>! Pick a mode below:\n\n"
             f"⚡ <b>Solo Cup:</b> 120s automated knockout (1–6)\n"
             f"🏟️ <b>Host Tournament:</b> Team A vs Team B\n"
             f"🤖 <b>Challenge Bot:</b> Instant 1v1 vs Smart AI"
@@ -151,7 +155,7 @@ async def cmd_start(message: Message, bot: Bot):
     text = (
         f"🏏 <b>JPL CRICKET BOT</b>\n"
         f"──────────\n"
-        f"Welcome, <b>{username}</b>! You're ready to play.\n\n"
+        f"Welcome, <b>{safe_username}</b>! You're ready to play.\n\n"
         f"🎯 <b>Bowler:</b> Type your secret number in DM\n"
         f"🏏 <b>Batsman:</b> Type your shot in Group (or DM vs Bot)\n\n"
         f"<i>Use the buttons below to play, read rules, or check stats:</i>"
@@ -241,9 +245,9 @@ async def on_menu_start_tourn(callback: CallbackQuery, bot: Bot):
     keyboard = get_claim_host_keyboard(t_id)
     text = (
         f"🏆 <b>JPL CRICKET BOT • HOST TOURNAMENT</b>\n\n"
-        f"🏆 <b>{t_name}</b>\n"
+        f"🏆 <b>{html.escape(str(t_name))}</b>\n"
         f"Mode: <b>Team A vs Team B</b>\n"
-        f"Created by: <b>{username.lstrip('@')}</b>\n\n"
+        f"Created by: <b>{html.escape(username.lstrip('@'))}</b>\n\n"
         f"👉 <i>Tap below to claim host controls:</i>"
     )
     await MediaService.send_with_image(bot, chat_id, "match_start", text, reply_markup=keyboard)
@@ -259,6 +263,11 @@ async def on_menu_cancel(callback: CallbackQuery):
 # Direct commands: /start_solo, /start_tournament, and /cancel
 @router.message(Command("start_solo"))
 async def cmd_start_solo_direct(message: Message, bot: Bot):
+    if not message.from_user:
+        return
+    if message.chat.type == "private":
+        await message.answer("⚠️ Tournaments can only be started in a group chat! Add me to a group and try again.")
+        return
     chat_id = message.chat.id
     if message.chat.type in ["group", "supergroup"] and await has_active_group_session(chat_id):
         await message.answer("⚠️ A tournament or match is already active in this group! Use /cancel first.")
@@ -277,7 +286,7 @@ async def cmd_start_solo_direct(message: Message, bot: Bot):
         )
         return
 
-    args = message.text.split(maxsplit=1)
+    args = (message.text or "").split(maxsplit=1)
     t_id = f"solo_{uuid.uuid4().hex[:6]}"
     t_name = args[1] if len(args) > 1 else f"Solo Cup #{t_id[-4:]}"
 
@@ -295,6 +304,11 @@ async def cmd_start_solo_direct(message: Message, bot: Bot):
 
 @router.message(Command("start_tournament"))
 async def cmd_start_tournament_direct(message: Message, bot: Bot):
+    if not message.from_user:
+        return
+    if message.chat.type == "private":
+        await message.answer("⚠️ Tournaments can only be started in a group chat! Add me to a group and try again.")
+        return
     from bot.services.media_service import MediaService
     chat_id = message.chat.id
     if message.chat.type in ["group", "supergroup"] and await has_active_group_session(chat_id):
@@ -304,7 +318,7 @@ async def cmd_start_tournament_direct(message: Message, bot: Bot):
     user = message.from_user
     username = resolve_player_name(user)
 
-    args = message.text.split(maxsplit=1)
+    args = (message.text or "").split(maxsplit=1)
     t_id = f"tourn_{uuid.uuid4().hex[:6]}"
     t_name = args[1] if len(args) > 1 else f"Premier Trophy #{t_id[-4:]}"
 
@@ -322,8 +336,8 @@ async def cmd_start_tournament_direct(message: Message, bot: Bot):
     keyboard = get_claim_host_keyboard(t_id)
     text = (
         f"🏆 <b>JPL CRICKET BOT • HOST TOURNAMENT</b>\n\n"
-        f"🏆 <b>{t_name}</b>\n"
-        f"Created by: <b>{username}</b>\n\n"
+        f"🏆 <b>{html.escape(str(t_name))}</b>\n"
+        f"Created by: <b>{html.escape(username)}</b>\n\n"
         f"👉 <i>Tap below to claim host controls:</i>"
     )
     await MediaService.send_with_image(bot, chat_id, "match_start", text, reply_markup=keyboard)
@@ -334,15 +348,22 @@ async def cmd_cancel_group_tournament(message: Message, bot: Bot):
     Cancels all ongoing tournaments and matches in the current group,
     or cancels an active 1v1 /challenge_bot match in private DM.
     """
+    if not message.from_user:
+        return
     user = message.from_user
     chat_id = message.chat.id
+
+    if not GameService.active_matches:
+        await GameService.recover_active_matches()
 
     if message.chat.type == "private":
         matches_db = await db.load("matches")
         cancelled = []
         for mid in [k for k, m in GameService.active_matches.items() if m.group_chat_id == chat_id]:
-            m = GameService.active_matches.pop(mid, None)
+            m = GameService.active_matches.get(mid)
             if m:
+                await GameService.cleanup_transients(mid, bot)
+                await GameService._delete_last_prompt(mid, m.group_chat_id, bot)
                 GameService.cleanup_match_cache(mid)
                 m.status = MatchStatus.ABANDONED
                 m.result_text = f"Cancelled by @{user.username or user.id}"
@@ -378,6 +399,8 @@ async def cmd_cancel_group_tournament(message: Message, bot: Bot):
             task = SoloTournamentService._running_countdowns.pop(tid, None)
             if task and not task.done():
                 task.cancel()
+            SoloTournamentService._clear_tournament_state(tid)
+            await SoloTournamentService._cleanup_reminders(tid, bot)
             cancelled_tournaments += 1
 
     if cancelled_tournaments:
@@ -390,9 +413,11 @@ async def cmd_cancel_group_tournament(message: Message, bot: Bot):
         if m.group_chat_id == chat_id
     ]
     for mid in active_ids:
-        match = GameService.active_matches.pop(mid, None)
+        match = GameService.active_matches.get(mid)
         if match:
-            GameService.cancel_turn_timer(mid)
+            await GameService.cleanup_transients(mid, bot)
+            await GameService._delete_last_prompt(mid, match.group_chat_id, bot)
+            GameService.cleanup_match_cache(mid)
             match.status = MatchStatus.ABANDONED
             match.result_text = f"Cancelled by @{user.username or user.id}"
             matches_db[mid] = match.model_dump()
@@ -407,7 +432,6 @@ async def cmd_cancel_group_tournament(message: Message, bot: Bot):
         return
 
     for m in cancelled_matches:
-        GameService.cleanup_match_cache(m.match_id)
         sb = ScoreboardFormatter.format_live_scoreboard(m)
         await message.answer(sb, parse_mode="HTML")
 
@@ -415,7 +439,7 @@ async def cmd_cancel_group_tournament(message: Message, bot: Bot):
         f"🛑 <b>CANCELLED BY ADMIN</b>\n\n"
         f"• Cancelled Tournaments: <b>{cancelled_tournaments}</b>\n"
         f"• Cancelled Matches: <b>{len(cancelled_matches)}</b>\n"
-        f"• Action by: @{user.username or user.id}",
+        f"• Action by: @{html.escape(str(user.username or user.id))}",
         parse_mode="HTML"
     )
 
@@ -481,6 +505,8 @@ async def cmd_toss(message: Message):
         _active_tosses.pop(k, None)
 
     caller = message.from_user
+    if not caller:
+        return
     caller_name = resolve_player_name(caller)
 
     opp_id = None
@@ -490,7 +516,13 @@ async def cmd_toss(message: Message):
         opp_id = opp.id
         opp_name = resolve_player_name(opp)
     else:
-        mentions = re.findall(r"@([a-zA-Z0-9_]{3,32})", message.text or "")
+        raw_text = (message.text or "").lstrip()
+        if raw_text.startswith("/"):
+            cmd_parts = raw_text.split(maxsplit=1)
+            arg_body = cmd_parts[1] if len(cmd_parts) > 1 else ""
+        else:
+            arg_body = raw_text
+        mentions = re.findall(r"@([a-zA-Z0-9_]{3,32})", arg_body)
         if mentions:
             opp_name = mentions[0]
             users = await db.load("users")
@@ -509,7 +541,7 @@ async def cmd_toss(message: Message):
     if not opp_name and message.chat.type in ["group", "supergroup"]:
         from bot.services.host_tournament_service import HostTournamentService
         tournaments = await db.load("tournaments")
-        for tid, t in tournaments.items():
+        for tid, t in reversed(list(tournaments.items())):
             if t.get("mode") == "host" and t.get("status") in ["registration", "active"] and t.get("group_chat_id") == message.chat.id:
                 teams_data = await HostTournamentService.get_teams(tid)
                 ta = teams_data.get("Team A", [])
@@ -553,9 +585,9 @@ async def cmd_toss(message: Message):
     caller_tag = format_user_tag(caller.id, caller_name)
     if host_tid and opp_name:
         opp_tag = format_user_tag(opp_id, opp_name)
-        vs_line = f"⚔️ <b>{team_a_name}</b> ({caller_tag}) vs <b>{team_b_name}</b> ({opp_tag})\n\n"
+        vs_line = f"⚔️ <b>{html.escape(str(team_a_name))}</b> ({caller_tag}) vs <b>{html.escape(str(team_b_name))}</b> ({opp_tag})\n\n"
     elif opp_name:
-        vs_line = f"⚔️ <b>{caller_name.lstrip('@')}</b> vs <b>{opp_name.lstrip('@')}</b>\n\n"
+        vs_line = f"⚔️ <b>{html.escape(caller_name.lstrip('@'))}</b> vs <b>{html.escape(opp_name.lstrip('@'))}</b>\n\n"
     else:
         vs_line = ""
 
@@ -570,6 +602,8 @@ async def cmd_toss(message: Message):
 
 @router.callback_query(F.data.startswith("toss_call:"))
 async def on_toss_call(callback: CallbackQuery):
+    if not callback.from_user:
+        return
     parts = callback.data.split(":")
     if len(parts) != 3:
         await callback.answer("Invalid toss.", show_alert=True)
@@ -619,8 +653,8 @@ async def on_toss_call(callback: CallbackQuery):
         return
 
     keyboard = get_toss_choice_keyboard(toss_id)
-    winner_tag = format_user_tag(toss["winner_id"], toss["winner_name"]) if toss["winner_id"] else f"<b>{toss['winner_name'].lstrip('@')}</b>"
-    c_clean = toss["caller_name"].lstrip("@")
+    winner_tag = format_user_tag(toss["winner_id"], toss["winner_name"]) if toss["winner_id"] else f"<b>{html.escape(toss['winner_name'].lstrip('@'))}</b>"
+    c_clean = html.escape(toss["caller_name"].lstrip("@"))
     await callback.message.edit_text(
         f"🪙 <b>COIN TOSS RESULT</b>\n"
         f"<b>{c_clean}</b> called <b>{call.upper()}</b> • Landed on <b>{outcome.upper()}</b>\n\n"
@@ -631,6 +665,8 @@ async def on_toss_call(callback: CallbackQuery):
 
 @router.callback_query(F.data.startswith("toss_pick:"))
 async def on_toss_pick(callback: CallbackQuery):
+    if not callback.from_user:
+        return
     parts = callback.data.split(":")
     if len(parts) != 3:
         await callback.answer("Invalid choice.", show_alert=True)
@@ -680,19 +716,19 @@ async def on_toss_pick(callback: CallbackQuery):
             teams_data = await HostTournamentService.get_teams(tid)
             await upsert_host_roster_message(t, teams_data, getattr(callback, "bot", None), toss["chat_id"])
         extra = (
-            f"\n\n🏏 Batting 1st: <b>{team_names[batting_first]}</b>\n"
-            f"🎯 Bowling 1st: <b>{team_names[bowling_first]}</b>\n"
+            f"\n\n🏏 Batting 1st: <b>{html.escape(str(team_names[batting_first]))}</b>\n"
+            f"🎯 Bowling 1st: <b>{html.escape(str(team_names[bowling_first]))}</b>\n"
             f"<i>Host can now run /start_match — batting order is locked!</i>"
         )
     elif toss["opp_name"]:
         other_name = toss["opp_name"] if toss["winner_name"] == toss["caller_name"] else toss["caller_name"]
-        bat_first = (toss["winner_name"] if choice == "bat" else other_name).lstrip("@")
-        bowl_first = (other_name if choice == "bat" else toss["winner_name"]).lstrip("@")
+        bat_first = html.escape((toss["winner_name"] if choice == "bat" else other_name).lstrip("@"))
+        bowl_first = html.escape((other_name if choice == "bat" else toss["winner_name"]).lstrip("@"))
         extra = f"\n\n🏏 Bat 1st: <b>{bat_first}</b> • 🎯 Bowl 1st: <b>{bowl_first}</b>"
     else:
         extra = ""
 
-    winner_tag = format_user_tag(toss["winner_id"], toss["winner_name"]) if toss["winner_id"] else f"<b>{toss['winner_name'].lstrip('@')}</b>"
+    winner_tag = format_user_tag(toss["winner_id"], toss["winner_name"]) if toss["winner_id"] else f"<b>{html.escape(toss['winner_name'].lstrip('@'))}</b>"
     decision_text = (
         f"🪙 <b>TOSS DECISION</b>\n"
         f"🏆 {winner_tag} won the toss & elected to <b>{action_str}</b>{extra}"
@@ -933,18 +969,23 @@ async def _build_stats_text(user_id: int) -> str:
 
 async def _build_history_text(user_id: int) -> str:
     matches_db = await db.load("matches")
+    uid_str = str(user_id)
     user_matches = [
         m for m in matches_db.values()
-        if isinstance(m, dict) and (m.get("player1_id") == user_id or m.get("player2_id") == user_id)
+        if isinstance(m, dict) and (
+            m.get("player1_id") == user_id
+            or m.get("player2_id") == user_id
+            or uid_str in (m.get("solo_player_stats") or {})
+        )
     ]
     if not user_matches:
         return "📜 <b>RECENT MATCH HISTORY</b>\n──────────\nNo matches played yet."
     user_matches.sort(key=lambda x: x.get("created_at", 0), reverse=True)
     text = "📜 <b>RECENT MATCH HISTORY</b>\n──────────\n"
     for m in user_matches[:5]:
-        p1 = (m.get("player1_username") or "P1").lstrip("@")
-        p2 = (m.get("player2_username") or "P2").lstrip("@")
-        result = m.get("result_text") or m.get("status")
+        p1 = html.escape(str(m.get("player1_username") or "P1").lstrip("@"))
+        p2 = html.escape(str(m.get("player2_username") or "P2").lstrip("@"))
+        result = html.escape(str(m.get("result_text") or m.get("status") or ""))
         text += f"• <b>{p1}</b> vs <b>{p2}</b>\n  {result}\n\n"
     return text
 
@@ -1075,9 +1116,12 @@ async def on_leaderboard_image(callback: CallbackQuery, bot: Bot):
     cat_map = {
         "wins": ("TOP WINS", lb.get("global_wins", []), lambda p: f"{p['matches_won']} Wins"),
         "runs": ("TOP RUNS", lb.get("highest_runs", []), lambda p: f"{p['total_runs']} Runs"),
+        "high": ("HIGHEST SCORE", lb.get("highest_score", []), lambda p: f"{p.get('highest_score', 0)} Runs"),
         "wickets": ("MOST WICKETS", lb.get("most_wickets", []), lambda p: f"{p.get('wickets_taken', 0)} Wkts"),
         "sixes": ("MOST SIXES", lb.get("most_sixes", []), lambda p: f"{p.get('sixes', 0)} Sixes"),
         "motm": ("MOST MOTMs", lb.get("motm", []), lambda p: f"{p.get('motm_awards', 0)} MOTMs"),
+        "winpct": ("BEST WIN %", lb.get("best_win_percentage", []), lambda p: f"{p.get('win_percentage', 0)}%"),
+        "streak": ("LONGEST STREAK", lb.get("longest_streak", []), lambda p: f"{p.get('longest_streak', 0)} Streak"),
         "elo": ("TOP ELO RANK", lb.get("elo_rank", []), lambda p: f"{p.get('elo', 1000)} ELO"),
     }
     title, items, val_fn = cat_map.get(cat, cat_map["wins"])
@@ -1110,7 +1154,7 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
         else:
             text = (
                 f"🏏 <b>JPL CRICKET BOT</b>\n──────────\n"
-                f"Welcome, <b>{username}</b>! Choose an option below:"
+                f"Welcome, <b>{html.escape(username)}</b>! Choose an option below:"
             )
             await _show_or_edit(callback, text, reply_markup=get_dm_start_keyboard())
         return
@@ -1192,15 +1236,33 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
         else:
             text = "🏆 <b>ACTIVE TOURNAMENTS</b>\n──────────\n"
             for t in active[:6]:
-                text += f"• <b>{t.get('name')}</b> ({t.get('mode', '').upper()} • {t.get('status', '').upper()})\n"
+                text += (
+                    f"• <b>{html.escape(str(t.get('name') or ''))}</b> "
+                    f"({html.escape(str(t.get('mode', '')).upper())} • {html.escape(str(t.get('status', '')).upper())})\n"
+                )
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Main Menu", callback_data="hub:main")]])
         await _show_or_edit(callback, text, reply_markup=kb)
         return
 
     if action == "challenge_bot":
+        if is_group:
+            try:
+                await bot.send_chat_action(chat_id=user.id, action="typing")
+            except Exception:
+                bot_uname = GameService._get_bot_username(bot).lstrip("@")
+                await callback.answer(
+                    f"❌ Open https://t.me/{bot_uname} and press /start first so I can DM your bowling turns!",
+                    show_alert=True,
+                )
+                return
         if is_group and await has_active_group_session(chat.id):
             await callback.answer("⚠️ A game or tournament is already active in this group!", show_alert=True)
             return
+        if not is_group:
+            for m in GameService.active_matches.values():
+                if m.group_chat_id == chat.id and m.status in (MatchStatus.IN_PROGRESS, MatchStatus.PAUSED, MatchStatus.INNINGS_BREAK):
+                    await callback.answer("⚠️ You already have an active match in this chat!", show_alert=True)
+                    return
         from game_engine.bot_ai import BotPsychologyEngine
         match_id = f"bot_{uuid.uuid4().hex[:8]}"
         await callback.answer("🤖 Starting 1v1 vs Smart Bot!")
@@ -1245,10 +1307,10 @@ async def cmd_tournaments(message: Message):
         mode_str = "Solo Automated" if t["mode"] == "solo" else "Host Controlled"
         arena_info = f"🏟️ Arena: Current Group\n" if t.get("group_chat_id") == message.chat.id else ""
         text = (
-            f"🏆 <b>TOURNAMENT: {t['name']}</b>\n\n"
-            f"📝 {t.get('description', '')}\n"
+            f"🏆 <b>TOURNAMENT: {html.escape(str(t['name']))}</b>\n\n"
+            f"📝 {html.escape(str(t.get('description', '')))}\n"
             f"⚙️ Mode: <b>{mode_str}</b>\n"
-            f"⚡ Status: <b>{t['status'].upper()}</b>\n"
+            f"⚡ Status: <b>{html.escape(str(t['status']).upper())}</b>\n"
             f"{arena_info}"
             f"👥 Registered: <b>{len(parts)} players</b>"
         )
@@ -1257,6 +1319,8 @@ async def cmd_tournaments(message: Message):
 
 @router.message(Command("mytournaments"))
 async def cmd_my_tournaments(message: Message):
+    if not message.from_user:
+        return
     user_id = message.from_user.id
     participants = await db.load("participants")
     my_tids = [p["tournament_id"] for p in participants if p["user_id"] == user_id]
@@ -1270,7 +1334,10 @@ async def cmd_my_tournaments(message: Message):
     for tid in set(my_tids):
         t = tournaments.get(tid)
         if t:
-            text += f"• <b>{t['name']}</b> ({t['mode'].upper()}) - Status: {t['status'].upper()}\n"
+            text += (
+                f"• <b>{html.escape(str(t['name']))}</b> "
+                f"({html.escape(str(t['mode']).upper())}) - Status: {html.escape(str(t['status']).upper())}\n"
+            )
 
     await message.answer(text, parse_mode="HTML")
 

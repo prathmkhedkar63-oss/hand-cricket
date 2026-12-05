@@ -1,3 +1,4 @@
+import html
 import random
 from typing import Dict, List, Optional
 
@@ -185,8 +186,8 @@ class CommentaryEngine:
         recent_runs: Optional[List[int]] = None,
     ) -> Dict[str, Optional[str]]:
         """Generates crisp 2-line randomized ball commentary (zero @ pings) plus milestone callouts."""
-        batsman = f"<b>{batsman_username.lstrip('@')}</b>"
-        bowler = f"<b>{bowler_username.lstrip('@')}</b>"
+        batsman = f"<b>{html.escape(batsman_username.lstrip('@'), quote=False)}</b>"
+        bowler = f"<b>{html.escape(bowler_username.lstrip('@'), quote=False)}</b>"
         ctx = {"batsman": batsman, "bowler": bowler, "balls": ball_number}
 
         key = "wicket" if is_wicket else str(runs_scored)

@@ -8,6 +8,8 @@ router = Router(name="game_handlers")
 # 1. PRIVATE CHAT TYPED INPUT (Bowling in DM, or Batting in a DM /challenge_bot match)
 @router.message(F.chat.type == "private", F.text, ~F.text.startswith("/"))
 async def on_private_typed_input(message: Message, bot: Bot):
+    if not message.from_user:
+        return
     user_id = message.from_user.id
     raw = message.text.strip()
 
@@ -65,6 +67,8 @@ async def on_private_typed_input(message: Message, bot: Bot):
 # 2. GROUP CHAT TYPED INPUT (Batsman typing in group)
 @router.message(F.chat.type.in_({"group", "supergroup"}), F.text, ~F.text.startswith("/"))
 async def on_group_typed_input(message: Message, bot: Bot):
+    if not message.from_user:
+        return
     user_id = message.from_user.id
     chat_id = message.chat.id
     raw = message.text.strip()

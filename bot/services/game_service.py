@@ -1,4 +1,5 @@
 import asyncio
+import html
 import random
 import time
 import logging
@@ -118,7 +119,7 @@ class GameService:
                 continue
             try:
                 match = MatchState(**m_data)
-                if match.status == MatchStatus.IN_PROGRESS:
+                if match.status in (MatchStatus.IN_PROGRESS, MatchStatus.PAUSED, MatchStatus.INNINGS_BREAK):
                     cls.active_matches[mid] = match
             except Exception:
                 continue
@@ -273,22 +274,52 @@ class GameService:
 
                 await cls._refresh_group_scoreboard(match, bot)
 
+            # Auto Super Over on Tie (when batsman dismissed on 3rd warning with scores level)
+            if match.status == MatchStatus.TIED and not match.is_super_over:
+                if GameEngine.start_super_over(match):
+                    await cls.save_match(match)
+                    if match.group_chat_id:
+                        try:
+                            bat_tag = format_user_tag(match.current_batsman_id, match.current_batsman_username)
+                            bowl_tag = format_user_tag(match.current_bowler_id, match.current_bowler_username)
+                            await bot.send_message(
+                                chat_id=match.group_chat_id,
+                                text=(
+                                    f"🔥 <b>MATCH TIED — SUPER OVER!</b>\n"
+                                    f"⚔️ 1 Over (6 Balls) per side\n"
+                                    f"🏏 Bat 1st: {bat_tag} • 🎯 Bowl 1st: {bowl_tag}"
+                                ),
+                                parse_mode="HTML"
+                            )
+                        except Exception:
+                            pass
+                    await cls.prompt_bowler(match, bot)
+                    return
+
             # Handle match completion
             if match.status in [MatchStatus.COMPLETED, MatchStatus.TIED]:
                 cls.cleanup_match_cache(match.match_id)
                 await StatsService.update_match_stats(match)
                 await cls.cleanup_match_db(match.match_id)
                 if match.group_chat_id:
-                    winner_tag = format_user_tag(match.winner_id or 0, match.winner_username or "Winner")
-                    res_clean = (match.result_text or "").replace("@", "")
+                    res_clean = html.escape((match.result_text or "").replace("@", ""), quote=False)
+                    if match.status == MatchStatus.TIED or not match.winner_id:
+                        over_msg = (
+                            f"🏁 <b>MATCH OVER</b>\n"
+                            f"🤝 <b>Match Tied!</b>\n"
+                            f"📝 {res_clean}"
+                        )
+                    else:
+                        winner_tag = format_user_tag(match.winner_id, match.winner_username or "Winner")
+                        over_msg = (
+                            f"🏁 <b>MATCH OVER</b>\n"
+                            f"🏆 <b>Winner:</b> {winner_tag}\n"
+                            f"📝 {res_clean}"
+                        )
                     try:
                         await bot.send_message(
                             chat_id=match.group_chat_id,
-                            text=(
-                                f"🏁 <b>MATCH OVER</b>\n"
-                                f"🏆 <b>Winner:</b> {winner_tag}\n"
-                                f"📝 {res_clean}"
-                            ),
+                            text=over_msg,
                             parse_mode="HTML"
                         )
                     except Exception:
@@ -383,14 +414,17 @@ class GameService:
         if match_id in matches_db:
             match_data = matches_db[match_id]
             match = MatchState(**match_data)
-            if match.status == MatchStatus.IN_PROGRESS:
-                cls.active_matches[match_id] = match
+            if match.status in (MatchStatus.IN_PROGRESS, MatchStatus.PAUSED, MatchStatus.INNINGS_BREAK):
+                cls.active_matches[mid] = match
             return match
         return None
 
     @classmethod
     async def save_match(cls, match: MatchState, flush_disk: bool = True):
-        cls.active_matches[match.match_id] = match
+        if match.status in (MatchStatus.IN_PROGRESS, MatchStatus.PAUSED, MatchStatus.INNINGS_BREAK):
+            cls.active_matches[match.match_id] = match
+        else:
+            cls.active_matches.pop(match.match_id, None)
         if flush_disk:
             matches_db = await db.load("matches")
             matches_db[match.match_id] = match.model_dump()
@@ -447,10 +481,12 @@ class GameService:
         # 1. Send clean AI Arena / VS Match Start graphic + caption (zero Ball-0 scorecard spam)
         try:
             from game_engine.scoreboard_image import ScoreboardImageGenerator
-            p1_clean = match.player1_username.lstrip("@")
-            p2_clean = match.player2_username.lstrip("@")
-            bat_clean = match.current_batsman_username.lstrip("@")
-            bowl_clean = match.current_bowler_username.lstrip("@")
+            p1_clean = html.escape(match.player1_username.lstrip("@"), quote=False)
+            p2_clean = html.escape(match.player2_username.lstrip("@"), quote=False)
+            t1_label = html.escape(match.team1_name, quote=False) if match.team1_name else p1_clean
+            t2_label = html.escape(match.team2_name, quote=False) if match.team2_name else p2_clean
+            bat_clean = html.escape(match.current_batsman_username.lstrip("@"), quote=False)
+            bowl_clean = html.escape(match.current_bowler_username.lstrip("@"), quote=False)
             is_bot_match = (match.player1_id < 0 or match.player2_id < 0)
             if is_bot_match:
                 human_av = av2 if match.player1_id < 0 else av1
@@ -468,7 +504,7 @@ class GameService:
                 )
                 start_fname = "match_vs.jpg"
             vs_caption = (
-                f"⚔️ <b>{match.team1_name or p1_clean}</b> vs <b>{match.team2_name or p2_clean}</b> ({match.round_name})\n"
+                f"⚔️ <b>{t1_label}</b> vs <b>{t2_label}</b> ({html.escape(match.round_name, quote=False)})\n"
                 f"🏏 Batting 1st: <b>{bat_clean}</b> • 🎯 Bowling 1st: <b>{bowl_clean}</b>\n"
                 f"<i>Use /score anytime for the live card.</i>"
             )
@@ -514,12 +550,14 @@ class GameService:
             return
 
         score_info = f"{current_inn.runs}/{current_inn.wickets} (Ball {current_inn.balls + 1})" if current_inn else "0/0"
-        bat_clean = match.current_batsman_username.lstrip("@")
+        bat_clean = html.escape(match.current_batsman_username.lstrip("@"), quote=False)
         if match.is_solo_rotation:
             header_line = f"🏆 Solo Arena ({len(match.solo_roster)} Players)"
             score_line = f"📊 Bat: {current_inn.runs if current_inn else 0} ({current_inn.balls if current_inn else 0}b) • Ov {match.solo_completed_overs}.{match.solo_over_balls}"
         else:
-            header_line = f"⚔️ {match.player1_username.lstrip('@')} vs {match.player2_username.lstrip('@')}"
+            p1_esc = html.escape(match.player1_username.lstrip("@"), quote=False)
+            p2_esc = html.escape(match.player2_username.lstrip("@"), quote=False)
+            header_line = f"⚔️ {p1_esc} vs {p2_esc}"
             score_line = f"📊 Inn {match.current_innings}: {score_info}"
         dm_text = (
             f"🎯 <b>YOUR TURN TO BOWL</b>\n"
@@ -630,7 +668,7 @@ class GameService:
         cls.cancel_turn_timer(match_id)
         await cls.save_match(match, flush_disk=False)
 
-        bat_clean = match.current_batsman_username.lstrip("@")
+        bat_clean = html.escape(match.current_batsman_username.lstrip("@"), quote=False)
         is_vs_bot = (match.current_batsman_id == BotPsychologyEngine.BOT_USER_ID)
         confirm_text = (
             f"🔒 Bowled <b>{number}</b> — @HandCricketAI batting..."
@@ -679,9 +717,9 @@ class GameService:
                 m_title = "💯 CENTURY!" if hit_hundred else "🔥 HALF-CENTURY!"
                 m_file = "milestone_100.jpg" if hit_hundred else "milestone_50.jpg"
                 m_cap = (
-                    f"👑 <b>CENTURY!</b> {ball.batsman_username.lstrip('@')} reaches <b>{ball.current_score}*</b>!"
+                    f"👑 <b>CENTURY!</b> {html.escape(ball.batsman_username.lstrip('@'), quote=False)} reaches <b>{ball.current_score}*</b>!"
                     if hit_hundred
-                    else f"🔥 <b>FIFTY!</b> {ball.batsman_username.lstrip('@')} reaches <b>{ball.current_score}*</b>!"
+                    else f"🔥 <b>FIFTY!</b> {html.escape(ball.batsman_username.lstrip('@'), quote=False)} reaches <b>{ball.current_score}*</b>!"
                 )
                 _, av = await asyncio.gather(
                     MediaService.send_video_or_animation(bot, match.group_chat_id, vkey, ball_text),
@@ -799,7 +837,8 @@ class GameService:
                 bowl_tag = format_user_tag(match.current_bowler_id, match.current_bowler_username)
                 if ball.is_wicket:
                     out_st = match.solo_player_stats.get(str(prev_bat_id), {})
-                    out_line = f"🔄 <b>{prev_bat_uname.lstrip('@')}</b> out ({out_st.get('runs', ball.current_score)} off {out_st.get('balls', ball.ball_number)}b)"
+                    prev_clean = html.escape(prev_bat_uname.lstrip("@"), quote=False)
+                    out_line = f"🔄 <b>{prev_clean}</b> out ({out_st.get('runs', ball.current_score)} off {out_st.get('balls', ball.ball_number)}b)"
                     if is_over_end:
                         solo_note = f"{out_line}\n🏏 Bat: {bat_tag} • 🎯 Bowl: {bowl_tag}"
                     elif prev_bowl_id != match.current_bowler_id:
@@ -986,9 +1025,9 @@ class GameService:
                     await db.save("statistics", stats)
 
                 champ_text = (
-                    f"🏆 <b>SOLO CHAMPION — {t['name']}</b>\n"
+                    f"🏆 <b>SOLO CHAMPION — {html.escape(t['name'], quote=False)}</b>\n"
                     f"👑 Winner: {format_user_tag(match.winner_id or 0, match.winner_username or 'Champion')}\n"
-                    f"📝 {(match.result_text or '').replace('@', '')}"
+                    f"📝 {html.escape((match.result_text or '').replace('@', ''), quote=False)}"
                 )
                 try:
                     from game_engine.scoreboard_image import ScoreboardImageGenerator
@@ -1002,7 +1041,10 @@ class GameService:
                     )
                     await MediaService.send_generated_image(bot, t["group_chat_id"], champ_bytes, "champion.jpg", champ_text)
                 except Exception:
-                    pass
+                    try:
+                        await bot.send_message(chat_id=t["group_chat_id"], text=champ_text, parse_mode="HTML")
+                    except Exception:
+                        pass
                 return
 
             fixtures = t.get("round_fixtures", [])
@@ -1047,7 +1089,7 @@ class GameService:
                         await db.save("statistics", stats)
 
                     champ_text = (
-                        f"🏆 <b>TOURNAMENT CHAMPION — {t['name']}</b>\n"
+                        f"🏆 <b>TOURNAMENT CHAMPION — {html.escape(t['name'], quote=False)}</b>\n"
                         f"👑 Winner: {format_user_tag(champ['user_id'], champ['username'])}"
                     )
                     try:
@@ -1062,7 +1104,10 @@ class GameService:
                         )
                         await MediaService.send_generated_image(bot, t["group_chat_id"], champ_bytes, "champion.jpg", champ_text)
                     except Exception:
-                        pass
+                        try:
+                            await bot.send_message(chat_id=t["group_chat_id"], text=champ_text, parse_mode="HTML")
+                        except Exception:
+                            pass
                 else:
                     # Prepare next round
                     t["current_round"] += 1
@@ -1119,13 +1164,13 @@ class GameService:
             order_lines = []
             for idx, p in enumerate(roster, 1):
                 role_tag = " 🏏 <i>(Bat 1st)</i>" if idx == 1 else (" 🎯 <i>(Bowl Ov 1)</i>" if idx == 2 else "")
-                order_lines.append(f"{idx}. <b>{p['username'].lstrip('@')}</b>{role_tag}")
+                order_lines.append(f"{idx}. <b>{html.escape(p['username'].lstrip('@'), quote=False)}</b>{role_tag}")
             await MediaService.send_video_or_animation(
                 bot=bot,
                 chat_id=group_chat_id,
                 video_key="on_ready",
                 caption=(
-                    f"🚀 <b>{tournament['name']} • SOLO ARENA</b> ({len(roster)} Players)\n"
+                    f"🚀 <b>{html.escape(tournament['name'], quote=False)} • SOLO ARENA</b> ({len(roster)} Players)\n"
                     + "\n".join(order_lines)
                     + "\n<i>Use /score anytime for the live card.</i>"
                 ),

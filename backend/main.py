@@ -6,6 +6,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import os
 import asyncio
 import logging
 import time
@@ -24,10 +25,14 @@ from backend.api.hosts import router as hosts_router
 from backend.api.settings import router as settings_router
 from database.json_manager import db
 
+_enable_docs = os.environ.get("ENABLE_API_DOCS", "0").strip().lower() in {"1", "true", "yes"}
 app = FastAPI(
     title="Hand Cricket Bot - Admin API",
     version="1.0.0",
-    description="Production-grade REST API powering the Hand Cricket Bot & Tournament Management System"
+    description="Production-grade REST API powering the Hand Cricket Bot & Tournament Management System",
+    docs_url="/docs" if _enable_docs else None,
+    redoc_url="/redoc" if _enable_docs else None,
+    openapi_url="/openapi.json" if _enable_docs else None,
 )
 app.state.bot = None
 app.state.dp = None

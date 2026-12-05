@@ -54,11 +54,14 @@ class RateLimitMiddleware(BaseMiddleware):
                 self.mute_notified.pop(uid, None)
 
     async def _send_mute_notice(self, event: TelegramObject, uid: int, now: float, cb_msg: str, msg_text: str, alert: bool = False) -> None:
-        if isinstance(event, CallbackQuery):
-            await event.answer(cb_msg, show_alert=alert)
-        elif isinstance(event, Message) and (alert or now - self.mute_notified.get(uid, 0.0) > self.mute_seconds):
-            self.mute_notified[uid] = now
-            await event.reply(msg_text)
+        try:
+            if isinstance(event, CallbackQuery):
+                await event.answer(cb_msg, show_alert=alert)
+            elif isinstance(event, Message) and (alert or now - self.mute_notified.get(uid, 0.0) > self.mute_seconds):
+                self.mute_notified[uid] = now
+                await event.reply(msg_text)
+        except Exception:
+            pass
 
     async def __call__(
         self,
@@ -91,7 +94,10 @@ class RateLimitMiddleware(BaseMiddleware):
             last_time = self.user_last_action.get(uid, 0.0)
             if min_gap > 0 and (now - last_time) < min_gap:
                 if is_callback:
-                    await event.answer("⏳ Please slow down!", show_alert=False)
+                    try:
+                        await event.answer("⏳ Please slow down!", show_alert=False)
+                    except Exception:
+                        pass
                 return
             self.user_last_action[uid] = now
 
@@ -101,7 +107,10 @@ class RateLimitMiddleware(BaseMiddleware):
                 if cmd_base in self._HEAVY_COMMANDS and self.heavy_cmd_cooldown > 0:
                     last_heavy = self.user_last_heavy_cmd.get(uid, 0.0)
                     if (now - last_heavy) < self.heavy_cmd_cooldown:
-                        await event.reply("⏳ Please wait a couple of seconds before using that command again.")
+                        try:
+                            await event.reply("⏳ Please wait a couple of seconds before using that command again.")
+                        except Exception:
+                            pass
                         return
                     self.user_last_heavy_cmd[uid] = now
 

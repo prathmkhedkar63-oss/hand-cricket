@@ -47,6 +47,12 @@ class MediaService:
         if len(cls._video_file_id_cache) > 256:
             cls._video_file_id_cache.clear()
         if force_gc or removed > 0:
+            if force_gc:
+                try:
+                    from game_engine.scoreboard_image import clear_render_caches
+                    clear_render_caches()
+                except Exception:
+                    pass
             gc.collect()
         return removed
 

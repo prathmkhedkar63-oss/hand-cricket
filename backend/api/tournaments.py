@@ -59,7 +59,14 @@ async def delete_tournament(tournament_id: str, auth: dict = Depends(verify_toke
         raise HTTPException(status_code=404, detail="Tournament not found")
 
     tournaments[tournament_id]["status"] = "archived"
+    tournaments[tournament_id]["countdown_end_time"] = None
     await db.save("tournaments", tournaments)
+
+    from bot.services.solo_tournament_service import SoloTournamentService
+    task = SoloTournamentService._running_countdowns.pop(tournament_id, None)
+    if task and not task.done():
+        task.cancel()
+    SoloTournamentService._clear_tournament_state(tournament_id)
 
     await db.append("audit_logs", {
         "actor": auth.get("sub", "admin"),

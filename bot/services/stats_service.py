@@ -1,4 +1,5 @@
 import asyncio
+import heapq
 import time
 import html
 import logging
@@ -538,7 +539,7 @@ class StatsService:
                 return existing_lb
 
         stats_dict = await db.load("statistics")
-        all_stats = list(stats_dict.values())
+        all_stats = [s for s in stats_dict.values() if isinstance(s, dict) and "user_id" in s]
 
         def clean_entry(s):
             return {
@@ -560,35 +561,32 @@ class StatsService:
                 "longest_streak": s.get("highest_streak", 0)
             }
 
-        # Global wins
-        by_wins = sorted(all_stats, key=lambda x: (x.get("matches_won", 0), x.get("total_runs", 0)), reverse=True)
-        # Highest runs
-        by_runs = sorted(all_stats, key=lambda x: x.get("total_runs", 0), reverse=True)
-        # Highest individual score
-        by_highest_score = sorted(all_stats, key=lambda x: x.get("highest_score", 0), reverse=True)
-        # Best win % (minimum 3 matches)
         eligible_win_pct = [s for s in all_stats if s.get("matches_played", 0) >= 3]
-        by_win_pct = sorted(eligible_win_pct, key=lambda x: (x.get("win_percentage", 0), x.get("matches_won", 0)), reverse=True)
-        # Longest streak
-        by_streak = sorted(all_stats, key=lambda x: x.get("highest_streak", 0), reverse=True)
-        # Most wickets & sixes & MOTM
-        by_wickets = sorted(all_stats, key=lambda x: (x.get("wickets_taken", 0), -x.get("runs_conceded", 0)), reverse=True)
-        by_sixes = sorted(all_stats, key=lambda x: (x.get("sixes", 0), x.get("total_runs", 0)), reverse=True)
-        by_motm = sorted(all_stats, key=lambda x: (x.get("motm_awards", 0), x.get("matches_won", 0)), reverse=True)
-        by_elo = sorted(all_stats, key=lambda x: (x.get("elo", 1000), x.get("matches_won", 0)), reverse=True)
+        top_n = 50
+        by_wins = heapq.nlargest(top_n, all_stats, key=lambda x: (x.get("matches_won", 0), x.get("total_runs", 0)))
+        by_runs = heapq.nlargest(top_n, all_stats, key=lambda x: x.get("total_runs", 0))
+        by_highest_score = heapq.nlargest(top_n, all_stats, key=lambda x: x.get("highest_score", 0))
+        by_win_pct = heapq.nlargest(top_n, eligible_win_pct, key=lambda x: (x.get("win_percentage", 0), x.get("matches_won", 0)))
+        by_streak = heapq.nlargest(top_n, all_stats, key=lambda x: x.get("highest_streak", 0))
+        by_wickets = heapq.nlargest(top_n, all_stats, key=lambda x: (x.get("wickets_taken", 0), -x.get("runs_conceded", 0)))
+        by_sixes = heapq.nlargest(top_n, all_stats, key=lambda x: (x.get("sixes", 0), x.get("total_runs", 0)))
+        by_motm = heapq.nlargest(top_n, all_stats, key=lambda x: (x.get("motm_awards", 0), x.get("matches_won", 0)))
+        by_elo = heapq.nlargest(top_n, all_stats, key=lambda x: (x.get("elo", 1000), x.get("matches_won", 0)))
+        by_weekly = heapq.nlargest(top_n, all_stats, key=lambda x: x.get("weekly_wins", 0))
+        by_monthly = heapq.nlargest(top_n, all_stats, key=lambda x: x.get("monthly_wins", 0))
 
         leaderboard_data = {
-            "global_wins": [clean_entry(s) for s in by_wins[:50]],
-            "elo_rank": [clean_entry(s) for s in by_elo[:50]],
-            "highest_runs": [clean_entry(s) for s in by_runs[:50]],
-            "highest_score": [clean_entry(s) for s in by_highest_score[:50]],
-            "best_win_percentage": [clean_entry(s) for s in by_win_pct[:50]],
-            "longest_streak": [clean_entry(s) for s in by_streak[:50]],
-            "most_wickets": [clean_entry(s) for s in by_wickets[:50]],
-            "most_sixes": [clean_entry(s) for s in by_sixes[:50]],
-            "motm": [clean_entry(s) for s in by_motm[:50]],
-            "weekly": [clean_entry(s) for s in sorted(all_stats, key=lambda x: x.get("weekly_wins", 0), reverse=True)[:50]],
-            "monthly": [clean_entry(s) for s in sorted(all_stats, key=lambda x: x.get("monthly_wins", 0), reverse=True)[:50]],
+            "global_wins": [clean_entry(s) for s in by_wins],
+            "elo_rank": [clean_entry(s) for s in by_elo],
+            "highest_runs": [clean_entry(s) for s in by_runs],
+            "highest_score": [clean_entry(s) for s in by_highest_score],
+            "best_win_percentage": [clean_entry(s) for s in by_win_pct],
+            "longest_streak": [clean_entry(s) for s in by_streak],
+            "most_wickets": [clean_entry(s) for s in by_wickets],
+            "most_sixes": [clean_entry(s) for s in by_sixes],
+            "motm": [clean_entry(s) for s in by_motm],
+            "weekly": [clean_entry(s) for s in by_weekly],
+            "monthly": [clean_entry(s) for s in by_monthly],
             "last_updated": time.time()
         }
 

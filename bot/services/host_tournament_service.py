@@ -42,10 +42,18 @@ class HostTournamentService:
     async def assign_host(user_id: int, username: str, assigned_tournaments: Optional[List[str]] = None, assigned_by: int = 0):
         hosts = await db.load("hosts")
         uid_str = str(user_id)
+        existing = hosts.get(uid_str, {}) if isinstance(hosts.get(uid_str), dict) else {}
+        prev_assigned = existing.get("assigned_tournaments") or []
+        if assigned_tournaments is None:
+            merged_assigned = prev_assigned if prev_assigned else ["*"]
+        elif "*" in prev_assigned or "*" in assigned_tournaments:
+            merged_assigned = ["*"]
+        else:
+            merged_assigned = list(dict.fromkeys([*prev_assigned, *assigned_tournaments]))
         hosts[uid_str] = {
             "user_id": user_id,
             "username": username.lstrip("@"),
-            "assigned_tournaments": assigned_tournaments or ["*"],
+            "assigned_tournaments": merged_assigned,
             "assigned_by": assigned_by,
             "assigned_at": time.time(),
             "is_active": True
@@ -84,9 +92,12 @@ class HostTournamentService:
             if len(target_team) >= HostTournamentService.MAX_TEAM_SIZE:
                 return False, f"{team_name} already has the maximum {HostTournamentService.MAX_TEAM_SIZE} players!"
 
-            # Remove from opposite team if present
+            # Remove from opposite team if present (and clear captaincy on opposite team)
             opp_team = "Team B" if team_name == "Team A" else "Team A"
             t_teams[opp_team] = [p for p in t_teams[opp_team] if p["user_id"] != user_id]
+            opp_cap = t_teams.get("captains", {}).get(opp_team)
+            if opp_cap and opp_cap.get("user_id") == user_id:
+                del t_teams["captains"][opp_team]
 
             # Add to target team
             target_team.append({"user_id": user_id, "username": clean_user})
@@ -155,9 +166,16 @@ class HostTournamentService:
             return False, "Team must be either 'Team A' or 'Team B'."
 
         clean_user = username.lstrip("@")
-        # Ensure player is in the team roster
+        # Ensure player is in the team roster (and removed from opposite team if switching)
         target_team = t_teams[team_name]
         if not any(p["user_id"] == user_id for p in target_team):
+            if len(target_team) >= HostTournamentService.MAX_TEAM_SIZE:
+                return False, f"{team_name} already has the maximum {HostTournamentService.MAX_TEAM_SIZE} players!"
+            opp_team = "Team B" if team_name == "Team A" else "Team A"
+            t_teams[opp_team] = [p for p in t_teams[opp_team] if p["user_id"] != user_id]
+            opp_cap = t_teams.get("captains", {}).get(opp_team)
+            if opp_cap and opp_cap.get("user_id") == user_id:
+                del t_teams["captains"][opp_team]
             # Auto add if not present
             target_team.append({"user_id": user_id, "username": clean_user})
 

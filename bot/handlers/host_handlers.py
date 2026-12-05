@@ -29,21 +29,23 @@ async def get_active_host_tournament(message: Message) -> Optional[dict]:
     """
     Finds the active host tournament for this group where user is host or admin.
     """
+    if not message.from_user:
+        return None
     tournaments = await db.load("tournaments")
     user_id = message.from_user.id
-    is_super = (user_id == settings.SUPER_ADMIN_ID)
+    is_admin = await is_admin_user(user_id, getattr(message.from_user, "username", None))
 
-    # 1. Search for active tournament in this chat
-    for tid, t in tournaments.items():
+    # 1. Search for active tournament in this chat (most recent first)
+    for tid, t in reversed(list(tournaments.items())):
         if t.get("mode") == "host" and t.get("status") in ["registration", "active"]:
             if t.get("group_chat_id") == message.chat.id:
-                if is_super or t.get("host_id") == user_id:
+                if is_admin or t.get("host_id") == user_id:
                     return t
 
     # 2. Fallback: most recent host tournament owned by user
     for tid, t in reversed(list(tournaments.items())):
         if t.get("mode") == "host" and t.get("status") in ["registration", "active"]:
-            if is_super or t.get("host_id") == user_id:
+            if is_admin or t.get("host_id") == user_id:
                 return t
     return None
 
@@ -64,8 +66,15 @@ async def resolve_player(message: Message, arg_text: str = "") -> List[Tuple[int
 
     users = await db.load("users")
 
-    # 2. Text @mentions
-    mentions = re.findall(r"@([a-zA-Z0-9_]{3,32})", arg_text)
+    # 2. Text @mentions (strip leading /command(@BotName) so group bot mention is not parsed as a player)
+    stripped_args = (arg_text or "").lstrip()
+    if stripped_args.startswith("/"):
+        cmd_parts = stripped_args.split(maxsplit=1)
+        mention_text = cmd_parts[1] if len(cmd_parts) > 1 else ""
+    else:
+        mention_text = arg_text or ""
+
+    mentions = re.findall(r"@([a-zA-Z0-9_]{3,32})", mention_text)
     for m in mentions:
         found_id = None
         for uid, u in users.items():
@@ -207,7 +216,7 @@ async def on_claim_host(callback: CallbackQuery):
     username = resolve_player_name(user)
 
     # If host already claimed by someone else
-    if t.get("host_id") and t.get("host_id") != user.id and user.id != settings.SUPER_ADMIN_ID:
+    if t.get("host_id") and t.get("host_id") != user.id and not await is_admin_user(user.id, user.username):
         await callback.answer(f"Host already claimed by @{t.get('host_username', 'another user')}!", show_alert=True)
         return
 
@@ -385,7 +394,10 @@ async def cmd_set_cap_a(message: Message):
         return
 
     uid, uname = players[0]
-    await HostTournamentService.set_captain(t["tournament_id"], "Team A", uid, uname)
+    ok, cap_msg = await HostTournamentService.set_captain(t["tournament_id"], "Team A", uid, uname)
+    if not ok:
+        await message.answer(f"⚠️ {cap_msg}")
+        return
     if t.get("roster_message_id"):
         teams_data = await HostTournamentService.get_teams(t["tournament_id"])
         await _upsert_host_roster_message(t, teams_data, message)
@@ -404,7 +416,10 @@ async def cmd_set_cap_b(message: Message):
         return
 
     uid, uname = players[0]
-    await HostTournamentService.set_captain(t["tournament_id"], "Team B", uid, uname)
+    ok, cap_msg = await HostTournamentService.set_captain(t["tournament_id"], "Team B", uid, uname)
+    if not ok:
+        await message.answer(f"⚠️ {cap_msg}")
+        return
     if t.get("roster_message_id"):
         teams_data = await HostTournamentService.get_teams(t["tournament_id"])
         await _upsert_host_roster_message(t, teams_data, message)
@@ -435,7 +450,7 @@ async def cmd_set_overs(message: Message):
     await message.answer(
         f"⚙️ <b>MATCH OVERS CONFIGURED!</b>\n\n"
         f"Overs per innings: <b>{overs} Overs</b> ({overs * 6} Balls)\n"
-        f"Tournament: <b>{t['name']}</b>",
+        f"Tournament: <b>{html.escape(str(t['name']))}</b>",
         parse_mode="HTML"
     )
 
@@ -443,7 +458,7 @@ async def cmd_set_overs(message: Message):
 async def cmd_view_teams(message: Message, bot: Optional[Bot] = None):
     tournaments = await db.load("tournaments")
     target_t = None
-    for tid, t in tournaments.items():
+    for tid, t in reversed(list(tournaments.items())):
         if t.get("mode") == "host" and t.get("status") in ["registration", "active"]:
             if t.get("group_chat_id") == message.chat.id:
                 target_t = t
@@ -485,6 +500,13 @@ async def cmd_host_start_match(message: Message, bot: Bot):
         await message.answer("⚠️ No active host tournament found where you are the host.")
         return
 
+    if not GameService.active_matches:
+        await GameService.recover_active_matches()
+    for m in GameService.active_matches.values():
+        if m.group_chat_id == message.chat.id and m.status in (MatchStatus.IN_PROGRESS, MatchStatus.PAUSED, MatchStatus.INNINGS_BREAK):
+            await message.answer("⚠️ A match is already active in this group! Finish it or use /cancel first.")
+            return
+
     tid = t["tournament_id"]
     teams_data = await HostTournamentService.get_teams(tid)
     team_a = teams_data.get("Team A", [])
@@ -497,7 +519,13 @@ async def cmd_host_start_match(message: Message, bot: Bot):
         return
 
     # Check if host passed specific players (e.g. /start_match @batsman @bowler)
-    mentions = re.findall(r"@([a-zA-Z0-9_]{3,32})", message.text or "")
+    raw_text = (message.text or "").lstrip()
+    if raw_text.startswith("/"):
+        text_parts = raw_text.split(maxsplit=1)
+        arg_body = text_parts[1] if len(text_parts) > 1 else ""
+    else:
+        arg_body = raw_text
+    mentions = re.findall(r"@([a-zA-Z0-9_]{3,32})", arg_body)
     p1 = None
     p2 = None
 
@@ -512,11 +540,21 @@ async def cmd_host_start_match(message: Message, bot: Bot):
     cap_a = teams_data.get("captains", {}).get("Team A")
     cap_b = teams_data.get("captains", {}).get("Team B")
     toss = teams_data.get("toss") or {}
-    team_b_bats_first = (not p1 and not p2 and toss.get("batting_first") == "Team B")
+    team_a_ids = {int(p["user_id"]) for p in team_a if p.get("user_id") is not None}
+    team_b_ids = {int(p["user_id"]) for p in team_b if p.get("user_id") is not None}
+
+    if p1 and int(p1["user_id"]) in team_b_ids and (not p2 or int(p2["user_id"]) in team_a_ids):
+        team_b_bats_first = True
+    elif p1 and int(p1["user_id"]) in team_a_ids:
+        team_b_bats_first = False
+    else:
+        team_b_bats_first = (not p1 and not p2 and toss.get("batting_first") == "Team B")
 
     if team_b_bats_first:
-        p1 = cap_b if cap_b else team_b[0]
-        p2 = cap_a if cap_a else team_a[0]
+        if not p1:
+            p1 = cap_b if cap_b else team_b[0]
+        if not p2:
+            p2 = cap_a if cap_a else team_a[0]
         bat_team_name, bowl_team_name = team_b_name, team_a_name
         bat_members, bowl_members = team_b, team_a
     else:
@@ -618,20 +656,27 @@ async def _build_appoint_picker_keyboard(match, role: str) -> Optional[InlineKey
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 async def _apply_appointment(match, new_uid: int, new_uname: str, role: str, bot: Bot):
+    current_inn = match.second_innings if match.current_innings == 2 else match.first_innings
     match.player_warnings[str(new_uid)] = 0
     if role == "bowler":
         match.current_bowler_id = new_uid
         match.current_bowler_username = new_uname
         match.pending_bowler_number = None
         match.pending_bowler_ball_id = None
+        if current_inn:
+            current_inn.bowler_id = new_uid
+            current_inn.bowler_username = new_uname
     else:
         match.current_batsman_id = new_uid
         match.current_batsman_username = new_uname
+        if current_inn:
+            current_inn.batsman_id = new_uid
+            current_inn.batsman_username = new_uname
 
     match.status = MatchStatus.IN_PROGRESS
     await GameService.save_match(match)
 
-    if role == "bowler":
+    if role == "bowler" or match.pending_bowler_number is None:
         await GameService.prompt_bowler(match, bot)
     else:
         await GameService.prompt_batsman_in_group(match, bot)
@@ -651,6 +696,11 @@ async def cmd_appoint_batsman(message: Message, bot: Bot):
     await _appoint_match_player(message, bot, role="batsman")
 
 async def _appoint_match_player(message: Message, bot: Bot, role: str):
+    if not message.from_user:
+        return
+    if not GameService.active_matches:
+        await GameService.recover_active_matches()
+
     target_match = None
     for m in GameService.active_matches.values():
         if m.group_chat_id == message.chat.id:
@@ -753,46 +803,70 @@ async def on_appoint_pick(callback: CallbackQuery, bot: Bot):
 
 # --- Standard host dashboard / admin management ---
 
+async def _find_tournament_active_match(tid: Optional[str]):
+    if not tid:
+        return None
+    if not GameService.active_matches:
+        await GameService.recover_active_matches()
+    for m in GameService.active_matches.values():
+        if m.tournament_id == tid:
+            return m
+    return None
+
+def _build_host_dashboard_text(user, t: Optional[dict], total_assigned: int) -> str:
+    active_tid = t["tournament_id"] if t else ""
+    t_name = t.get("name", "None Selected") if t else "None Selected"
+    uname = getattr(user, "username", None) or user.id
+    return (
+        f"🛡️ <b>HOST CONTROL DASHBOARD</b>\n\n"
+        f"👤 Host: @{html.escape(str(uname))}\n"
+        f"🏆 Selected Tournament: <b>{html.escape(str(t_name))}</b> (ID: <code>{html.escape(str(active_tid or 'none'))}</code>)\n"
+        f"📋 Total Assigned: {total_assigned}\n\n"
+        f"Select an operation below to manage tournament proceedings:"
+    )
+
 @router.message(Command("host"))
 async def cmd_host(message: Message):
+    if not message.from_user:
+        return
     user_id = message.from_user.id
-    if not await check_host_auth(user_id):
+    username = getattr(message.from_user, "username", None)
+    if not await check_host_auth(user_id, username=username):
         await message.answer("🚫 You are not registered as an authorized tournament host.")
         return
 
     tournaments = await db.load("tournaments")
     assigned = []
-    for tid, t in tournaments.items():
-        if await check_host_auth(user_id, tid):
+    for tid, t in reversed(list(tournaments.items())):
+        if await check_host_auth(user_id, tid, username=username):
             assigned.append(t)
 
-    active_tid = assigned[0]["tournament_id"] if assigned else ""
-    t_name = assigned[0]["name"] if assigned else "None Selected"
-
+    selected = assigned[0] if assigned else None
+    active_tid = selected["tournament_id"] if selected else ""
     keyboard = get_host_dashboard_keyboard(active_tid)
-    text = (
-        f"🛡️ <b>HOST CONTROL DASHBOARD</b>\n\n"
-        f"👤 Host: @{message.from_user.username or user_id}\n"
-        f"🏆 Selected Tournament: <b>{t_name}</b> (ID: <code>{active_tid or 'none'}</code>)\n"
-        f"📋 Total Assigned: {len(assigned)}\n\n"
-        f"Select an operation below to manage tournament proceedings:"
-    )
+    text = _build_host_dashboard_text(message.from_user, selected, len(assigned))
     await message.answer(text, reply_markup=keyboard, parse_mode="HTML")
 
 @router.message(Command("hosttournaments"))
 async def cmd_host_tournaments(message: Message):
+    if not message.from_user:
+        return
     user_id = message.from_user.id
-    if not await check_host_auth(user_id):
+    username = getattr(message.from_user, "username", None)
+    if not await check_host_auth(user_id, username=username):
         await message.answer("🚫 Unauthorized.")
         return
 
     tournaments = await db.load("tournaments")
     text = "🏆 <b>YOUR ASSIGNED TOURNAMENTS</b>\n\n"
     found = 0
-    for tid, t in tournaments.items():
-        if await check_host_auth(user_id, tid):
+    for tid, t in reversed(list(tournaments.items())):
+        if await check_host_auth(user_id, tid, username=username):
             found += 1
-            text += f"{found}. <b>{t['name']}</b> ({t['mode'].upper()})\n   ID: <code>{tid}</code> | Status: {t['status'].upper()}\n\n"
+            t_name = html.escape(str(t.get("name", tid)))
+            t_mode = html.escape(str(t.get("mode", "host")).upper())
+            t_status = html.escape(str(t.get("status", "unknown")).upper())
+            text += f"{found}. <b>{t_name}</b> ({t_mode})\n   ID: <code>{html.escape(str(tid))}</code> | Status: {t_status}\n\n"
 
     if not found:
         text += "No tournaments assigned to you yet."
@@ -800,23 +874,30 @@ async def cmd_host_tournaments(message: Message):
 
 @router.message(Command("hostplayers"))
 async def cmd_host_players(message: Message):
+    if not message.from_user:
+        return
     user_id = message.from_user.id
-    if not await check_host_auth(user_id):
+    username = getattr(message.from_user, "username", None)
+    if not await check_host_auth(user_id, username=username):
         await message.answer("🚫 Unauthorized.")
         return
 
     tournaments = await db.load("tournaments")
-    args = message.text.split()
+    args = (message.text or "").split()
     tid = args[1] if len(args) > 1 else None
 
     if not tid:
-        for t_key, t in tournaments.items():
-            if (message.chat.type in ["group", "supergroup"] and t.get("group_chat_id") == message.chat.id) or await check_host_auth(user_id, t_key):
+        for t_key, t in reversed(list(tournaments.items())):
+            if (message.chat.type in ["group", "supergroup"] and t.get("group_chat_id") == message.chat.id) or await check_host_auth(user_id, t_key, username=username):
                 tid = t_key
                 break
 
     if not tid:
         await message.answer("Usage: <code>/hostplayers &lt;tournament_id&gt;</code>", parse_mode="HTML")
+        return
+
+    if not await check_host_auth(user_id, tid, username=username):
+        await message.answer("🚫 You are not authorized to view players for this tournament.")
         return
 
     parts = await TournamentService.get_tournament_participants(tid)
@@ -825,22 +906,29 @@ async def cmd_host_players(message: Message):
         text += "No participants registered yet."
     else:
         for idx, p in enumerate(parts, 1):
-            text += f"{idx}. @{p['username']} (ID: <code>{p['user_id']}</code>)\n"
+            uname = html.escape(str(p.get("username") or p["user_id"]))
+            text += f"{idx}. @{uname} (ID: <code>{p['user_id']}</code>)\n"
     await message.answer(text, parse_mode="HTML")
 
 @router.message(Command("hostmatches"))
 async def cmd_host_matches(message: Message):
+    if not message.from_user:
+        return
     user_id = message.from_user.id
-    if not await check_host_auth(user_id):
+    username = getattr(message.from_user, "username", None)
+    if not await check_host_auth(user_id, username=username):
         await message.answer("🚫 Unauthorized.")
         return
 
     matches = await db.load("matches")
     text = f"⚔️ <b>MATCHES OVERVIEW</b>\n\n"
     count = 0
-    for mid, m in matches.items():
+    for mid, m in reversed(list(matches.items())):
         count += 1
-        text += f"• <code>{mid}</code>: @{m.get('player1_username')} vs @{m.get('player2_username')} [{m.get('status').upper()}]\n"
+        p1 = html.escape(str(m.get("player1_username") or "Player 1"))
+        p2 = html.escape(str(m.get("player2_username") or "Player 2"))
+        st = html.escape(str(m.get("status") or "unknown").upper())
+        text += f"• <code>{html.escape(str(mid))}</code>: @{p1} vs @{p2} [{st}]\n"
         if count >= 10:
             break
 
@@ -850,12 +938,15 @@ async def cmd_host_matches(message: Message):
 
 @router.message(Command("hostannounce"))
 async def cmd_host_announce(message: Message, bot: Bot):
+    if not message.from_user:
+        return
     user_id = message.from_user.id
-    if not await check_host_auth(user_id):
+    username = getattr(message.from_user, "username", None)
+    if not await check_host_auth(user_id, username=username):
         await message.answer("🚫 Unauthorized.")
         return
 
-    args = message.text.split(maxsplit=2)
+    args = (message.text or "").split(maxsplit=2)
     if len(args) < 3:
         await message.answer("Usage: <code>/hostannounce &lt;tournament_id&gt; &lt;announcement text&gt;</code>", parse_mode="HTML")
         return
@@ -863,7 +954,7 @@ async def cmd_host_announce(message: Message, bot: Bot):
     tid = args[1]
     announcement = args[2]
 
-    if not await check_host_auth(user_id, tid):
+    if not await check_host_auth(user_id, tid, username=username):
         await message.answer("🚫 You are not authorized to manage this tournament.")
         return
 
@@ -873,7 +964,7 @@ async def cmd_host_announce(message: Message, bot: Bot):
         await message.answer("Tournament or group not found.")
         return
 
-    text = f"📢 <b>HOST ANNOUNCEMENT</b>\n\n🏆 <b>{t['name']}</b>\n\n{announcement}"
+    text = f"📢 <b>HOST ANNOUNCEMENT</b>\n\n🏆 <b>{html.escape(str(t.get('name', tid)))}</b>\n\n{html.escape(announcement)}"
     try:
         await bot.send_message(chat_id=t["group_chat_id"], text=text, parse_mode="HTML")
         await message.answer("✅ Announcement broadcasted to tournament group successfully.")
@@ -883,12 +974,15 @@ async def cmd_host_announce(message: Message, bot: Bot):
 # HOST CALLBACK DISPATCHER
 @router.callback_query(F.data.startswith("host:"))
 async def on_host_callback(callback: CallbackQuery, bot: Bot):
+    if not callback.from_user:
+        return
     user_id = callback.from_user.id
+    username = getattr(callback.from_user, "username", None)
     parts = callback.data.split(":")
     action = parts[1]
     tid = parts[2] if len(parts) > 2 and parts[2] != "none" else None
 
-    if not await check_host_auth(user_id, tid):
+    if not await check_host_auth(user_id, tid, username=username):
         await callback.answer("🚫 You do not have host permission for this tournament.", show_alert=True)
         return
 
@@ -898,7 +992,7 @@ async def on_host_callback(callback: CallbackQuery, bot: Bot):
     if action == "create_tourn":
         new_id = f"t_{uuid.uuid4().hex[:6]}"
         group_id = callback.message.chat.id if callback.message.chat.type in ["group", "supergroup"] else None
-        await TournamentService.create_tournament(
+        created_t = await TournamentService.create_tournament(
             tournament_id=new_id,
             name=f"Host Championship #{new_id[-4:]}",
             description="Host-managed hand cricket tournament",
@@ -907,21 +1001,87 @@ async def on_host_callback(callback: CallbackQuery, bot: Bot):
             creator_id=user_id,
             host_id=user_id
         )
+        await HostTournamentService.assign_host(user_id, username or str(user_id), [new_id], assigned_by=user_id)
+        tournaments[new_id] = created_t
+        assigned_count = sum(1 for k in tournaments if await check_host_auth(user_id, k, username=username))
         await callback.answer(f"Created Host Tournament {new_id}!", show_alert=True)
         keyboard = get_host_dashboard_keyboard(new_id)
-        await callback.message.edit_reply_markup(reply_markup=keyboard)
+        try:
+            await callback.message.edit_text(
+                _build_host_dashboard_text(callback.from_user, created_t, assigned_count),
+                reply_markup=keyboard,
+                parse_mode="HTML",
+            )
+        except Exception:
+            await callback.message.edit_reply_markup(reply_markup=keyboard)
         return
 
-    # Action 2: View Players
+    # Action 1b: Select / Switch Tournament
+    elif action == "select_tourn":
+        buttons = []
+        for k, t in reversed(list(tournaments.items())):
+            if t.get("status") == "cancelled":
+                continue
+            if await check_host_auth(user_id, k, username=username):
+                buttons.append([
+                    InlineKeyboardButton(
+                        text=f"🏆 {t.get('name', k)} ({str(t.get('status', '?')).upper()})",
+                        callback_data=f"host:switch_tourn:{k}",
+                    )
+                ])
+            if len(buttons) >= 10:
+                break
+        if not buttons:
+            await callback.answer("No tournaments available to select.", show_alert=True)
+            return
+        await callback.message.reply(
+            "📋 <b>SELECT A TOURNAMENT TO MANAGE:</b>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    elif action == "switch_tourn":
+        if not tid or tid not in tournaments:
+            await callback.answer("Tournament not found.", show_alert=True)
+            return
+        assigned_count = sum(1 for k in tournaments if await check_host_auth(user_id, k, username=username))
+        keyboard = get_host_dashboard_keyboard(tid)
+        await callback.message.reply(
+            _build_host_dashboard_text(callback.from_user, tournaments[tid], assigned_count),
+            reply_markup=keyboard,
+            parse_mode="HTML",
+        )
+        await callback.answer(f"Selected {tournaments[tid].get('name', tid)}!")
+        return
+
+    # Action 2: View / Add / Remove Players
+    elif action in ["add_player", "remove_player"]:
+        if not tid:
+            await callback.answer("No tournament selected.", show_alert=True)
+            return
+        verb = "add" if action == "add_player" else "remove"
+        await callback.message.reply(
+            f"ℹ️ To {verb} players in tournament <code>{html.escape(tid)}</code>, run these commands in your tournament group:\n"
+            f"• <code>/{verb}_a @player</code>\n"
+            f"• <code>/{verb}_b @player</code>",
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
     elif action == "view_players":
         if not tid:
             await callback.answer("No tournament selected.", show_alert=True)
             return
-        parts = await TournamentService.get_tournament_participants(tid)
-        if not parts:
+        parts_list = await TournamentService.get_tournament_participants(tid)
+        if not parts_list:
             await callback.answer("No participants registered.", show_alert=True)
             return
-        text = f"👥 <b>PLAYERS ({len(parts)}):</b>\n" + "\n".join([f"• @{p['username']} (ID: {p['user_id']})" for p in parts])
+        text = f"👥 <b>PLAYERS ({len(parts_list)}):</b>\n" + "\n".join(
+            [f"• @{html.escape(str(p.get('username') or p['user_id']))} (ID: {p['user_id']})" for p in parts_list]
+        )
         await callback.message.reply(text, parse_mode="HTML")
         await callback.answer()
         return
@@ -934,13 +1094,70 @@ async def on_host_callback(callback: CallbackQuery, bot: Bot):
         teams = await HostTournamentService.get_teams(tid)
         t_a = teams.get("Team A", [])
         t_b = teams.get("Team B", [])
+        name_a = html.escape(HostTournamentService.get_team_name(teams, "Team A"))
+        name_b = html.escape(HostTournamentService.get_team_name(teams, "Team B"))
         text = (
             f"📊 <b>TEAM ROSTERS:</b>\n\n"
-            f"🔴 <b>TEAM A ({len(t_a)}):</b>\n" + ("\n".join([f"• @{p['username']}" for p in t_a]) or "None") + "\n\n"
-            f"🔵 <b>TEAM B ({len(t_b)}):</b>\n" + ("\n".join([f"• @{p['username']}" for p in t_b]) or "None")
+            f"🔴 <b>{name_a} ({len(t_a)}):</b>\n" + ("\n".join([f"• @{html.escape(str(p.get('username') or p['user_id']))}" for p in t_a]) or "None") + "\n\n"
+            f"🔵 <b>{name_b} ({len(t_b)}):</b>\n" + ("\n".join([f"• @{html.escape(str(p.get('username') or p['user_id']))}" for p in t_b]) or "None")
         )
+        if action in ["team_a", "team_b"]:
+            suffix = "a" if action == "team_a" else "b"
+            text += f"\n\n💡 Manage with <code>/add_{suffix}</code>, <code>/remove_{suffix}</code>, <code>/cap_{suffix}</code>, <code>/teamname_{suffix}</code>"
         await callback.message.reply(text, parse_mode="HTML")
         await callback.answer()
+        return
+
+    # Action 3b: Select Match / Batsman / Bowler / Start Tournament
+    elif action == "select_match":
+        if not tid:
+            await callback.answer("No tournament selected.", show_alert=True)
+            return
+        teams = await HostTournamentService.get_teams(tid)
+        t_a = teams.get("Team A", [])
+        t_b = teams.get("Team B", [])
+        await callback.message.reply(
+            f"⚔️ <b>MATCH SETUP</b> (<code>{html.escape(tid)}</code>)\n"
+            f"🔴 Team A: {len(t_a)} player(s) | 🔵 Team B: {len(t_b)} player(s)\n\n"
+            f"Use <code>/start_match @batsman @bowler</code> in the group or click <b>Start Match</b>.",
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    elif action in ["select_bat", "select_bowl"]:
+        if not tid:
+            await callback.answer("No tournament selected.", show_alert=True)
+            return
+        target = await _find_tournament_active_match(tid)
+        if not target:
+            await callback.answer("No live match currently active in this tournament.", show_alert=True)
+            return
+        role = "batsman" if action == "select_bat" else "bowler"
+        picker_kb = await _build_appoint_picker_keyboard(target, role)
+        if not picker_kb:
+            await callback.answer(f"No team roster found; use /appoint_{role} @player in group.", show_alert=True)
+            return
+        await callback.message.reply(
+            f"👇 <b>Tap a player to appoint as {role.upper()}:</b>",
+            reply_markup=picker_kb,
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    elif action == "start_tourn":
+        if not tid or tid not in tournaments:
+            await callback.answer("Tournament not found.", show_alert=True)
+            return
+        t_obj = tournaments[tid]
+        if t_obj.get("status") not in ["registration", "countdown"]:
+            await callback.answer(f"Tournament is already {t_obj.get('status')}.", show_alert=True)
+            return
+        t_obj["status"] = "active"
+        t_obj["started_at"] = time.time()
+        await db.save("tournaments", tournaments)
+        await callback.answer("🚀 Tournament is now ACTIVE!", show_alert=True)
         return
 
     # Action 4: Start Match
@@ -948,20 +1165,51 @@ async def on_host_callback(callback: CallbackQuery, bot: Bot):
         if not tid:
             await callback.answer("No tournament selected.", show_alert=True)
             return
-        parts = await TournamentService.get_tournament_participants(tid)
-        if len(parts) < 2:
-            await callback.answer("Need at least 2 registered players.", show_alert=True)
-            return
-
-        p1 = parts[0]
-        p2 = parts[1]
         t = tournaments.get(tid, {})
         group_id = callback.message.chat.id if callback.message.chat.type in ["group", "supergroup"] else t.get("group_chat_id")
         if not group_id:
             await callback.answer("⚠️ No playing group set. Run /setgroup <id> inside your playing group first!", show_alert=True)
             return
-        match_id = f"hm_{tid}_{uuid.uuid4().hex[:6]}"
 
+        if not GameService.active_matches:
+            await GameService.recover_active_matches()
+        for m in GameService.active_matches.values():
+            if m.group_chat_id == group_id and m.status in (MatchStatus.IN_PROGRESS, MatchStatus.PAUSED, MatchStatus.INNINGS_BREAK):
+                await callback.answer("⚠️ A match is already active in this group!", show_alert=True)
+                return
+
+        teams_data = await HostTournamentService.get_teams(tid)
+        team_a = teams_data.get("Team A", [])
+        team_b = teams_data.get("Team B", [])
+        if team_a and team_b:
+            team_a_name = HostTournamentService.get_team_name(teams_data, "Team A")
+            team_b_name = HostTournamentService.get_team_name(teams_data, "Team B")
+            cap_a = teams_data.get("captains", {}).get("Team A")
+            cap_b = teams_data.get("captains", {}).get("Team B")
+            toss = teams_data.get("toss") or {}
+            if toss.get("batting_first") == "Team B":
+                p1 = cap_b if cap_b else team_b[0]
+                p2 = cap_a if cap_a else team_a[0]
+                bat_team_name, bowl_team_name = team_b_name, team_a_name
+                bat_members, bowl_members = team_b, team_a
+            else:
+                p1 = cap_a if cap_a else team_a[0]
+                p2 = cap_b if cap_b else team_b[0]
+                bat_team_name, bowl_team_name = team_a_name, team_b_name
+                bat_members, bowl_members = team_a, team_b
+            round_name = f"{bat_team_name} vs {bowl_team_name}"
+        else:
+            parts_list = await TournamentService.get_tournament_participants(tid)
+            if len(parts_list) < 2:
+                await callback.answer("Need at least 2 registered players (or players in Team A & Team B).", show_alert=True)
+                return
+            p1 = parts_list[0]
+            p2 = parts_list[1]
+            bat_team_name, bowl_team_name = None, None
+            bat_members, bowl_members = None, None
+            round_name = "Host Match"
+
+        match_id = f"hm_{tid}_{uuid.uuid4().hex[:6]}"
         await GameService.start_new_match(
             match_id=match_id,
             player1_id=p1["user_id"],
@@ -971,53 +1219,136 @@ async def on_host_callback(callback: CallbackQuery, bot: Bot):
             group_chat_id=group_id,
             bot=bot,
             tournament_id=tid,
-            round_name="Host Match",
-            max_balls=36,
-            wickets=1
+            round_name=round_name,
+            max_balls=t.get("max_balls", 36),
+            wickets=1,
+            team1_name=bat_team_name,
+            team2_name=bowl_team_name,
+            team1_members=bat_members,
+            team2_members=bowl_members,
         )
         await callback.answer(f"Match started between @{p1['username']} and @{p2['username']}!", show_alert=True)
         return
 
-    # Action 5: Pause / Resume / End Match
-    elif action in ["pause_match", "resume_match", "end_match"]:
-        target = None
-        for m in GameService.active_matches.values():
-            if m.tournament_id == tid:
-                target = m
-                break
-
+    # Action 5: Pause / Resume / End / Reset Match
+    elif action in ["pause_match", "resume_match", "end_match", "reset_match"]:
+        target = await _find_tournament_active_match(tid)
         if not target:
             await callback.answer("No live match currently active in this tournament.", show_alert=True)
             return
 
         if action == "pause_match":
             target.status = MatchStatus.PAUSED
+            GameService.cancel_turn_timer(target.match_id)
+            await GameService.save_match(target)
             await callback.answer("Match paused.", show_alert=True)
         elif action == "resume_match":
             target.status = MatchStatus.IN_PROGRESS
+            await GameService.save_match(target)
+            if target.pending_bowler_number is None:
+                await GameService.prompt_bowler(target, bot)
+            else:
+                await GameService.prompt_batsman_in_group(target, bot)
             await callback.answer("Match resumed.", show_alert=True)
-        elif action == "end_match":
-            target.status = MatchStatus.COMPLETED
-            target.result_text = "Ended manually by tournament host."
-            GameService.active_matches.pop(target.match_id, None)
-            await callback.answer("Match ended.", show_alert=True)
-
-        await GameService.save_match(target)
+        elif action in ["end_match", "reset_match"]:
+            await GameService.cleanup_transients(target.match_id, bot)
+            await GameService._delete_last_prompt(target.match_id, target.group_chat_id, bot)
+            target.status = MatchStatus.ABANDONED if action == "reset_match" else MatchStatus.COMPLETED
+            target.result_text = "Reset manually by tournament host." if action == "reset_match" else "Ended manually by tournament host."
+            GameService.cleanup_match_cache(target.match_id)
+            await GameService.flush_pending_balls()
+            await GameService.save_match(target)
+            msg_done = "Match reset! You can now start a fresh match." if action == "reset_match" else "Match ended."
+            await callback.answer(msg_done, show_alert=True)
         return
 
     # Action 6: View Live Scoreboard
     elif action == "scoreboard":
-        target = None
-        for m in GameService.active_matches.values():
-            if m.tournament_id == tid:
-                target = m
-                break
+        target = await _find_tournament_active_match(tid)
         if not target:
             await callback.answer("No ongoing match to display.", show_alert=True)
             return
         sb = ScoreboardFormatter.format_live_scoreboard(target)
         await callback.message.reply(sb, parse_mode="HTML")
         await callback.answer()
+        return
+
+    # Action 7: Match History / Winner / Next Round / Finish Tournament
+    elif action == "history":
+        if not tid:
+            await callback.answer("No tournament selected.", show_alert=True)
+            return
+        matches = await db.load("matches")
+        t_matches = [m for m in reversed(list(matches.values())) if m.get("tournament_id") == tid][:10]
+        if not t_matches:
+            await callback.answer("No matches recorded for this tournament yet.", show_alert=True)
+            return
+        lines = [f"📜 <b>MATCH HISTORY ({html.escape(tid)}):</b>\n"]
+        for m in t_matches:
+            p1 = html.escape(str(m.get("player1_username") or "Player 1"))
+            p2 = html.escape(str(m.get("player2_username") or "Player 2"))
+            st = html.escape(str(m.get("status") or "unknown").upper())
+            lines.append(f"• <code>{html.escape(str(m.get('match_id')))}</code>: @{p1} vs @{p2} [{st}]")
+        await callback.message.reply("\n".join(lines), parse_mode="HTML")
+        await callback.answer()
+        return
+
+    elif action == "dec_winner":
+        if not tid or tid not in tournaments:
+            await callback.answer("Tournament not found.", show_alert=True)
+            return
+        matches = await db.load("matches")
+        winner_m = None
+        for m in reversed(list(matches.values())):
+            if m.get("tournament_id") == tid and m.get("status") == MatchStatus.COMPLETED.value and m.get("winner_id"):
+                winner_m = m
+                break
+        if not winner_m:
+            await callback.answer("No completed match with a winner found yet in this tournament.", show_alert=True)
+            return
+        t_obj = tournaments[tid]
+        t_obj["champion_id"] = winner_m["winner_id"]
+        t_obj["champion_username"] = winner_m.get("winner_username")
+        t_obj["status"] = "completed"
+        t_obj["completed_at"] = time.time()
+        await db.save("tournaments", tournaments)
+        champ_name = html.escape(str(t_obj.get("champion_username") or t_obj["champion_id"]))
+        await callback.message.reply(
+            f"🏆 <b>CHAMPION DECLARED!</b>\n\n"
+            f"Tournament: <b>{html.escape(str(t_obj.get('name', tid)))}</b>\n"
+            f"Winner: <b>@{champ_name}</b>",
+            parse_mode="HTML",
+        )
+        await callback.answer("Champion declared!", show_alert=True)
+        return
+
+    elif action == "next_round":
+        if not tid or tid not in tournaments:
+            await callback.answer("Tournament not found.", show_alert=True)
+            return
+        t_obj = tournaments[tid]
+        next_num = int(t_obj.get("current_round") or 1) + 1
+        t_obj["current_round"] = next_num
+        t_obj["round_name"] = f"Round {next_num}"
+        await db.save("tournaments", tournaments)
+        await callback.answer(f"⏭️ Advanced to Round {next_num}!", show_alert=True)
+        return
+
+    elif action == "finish_tourn":
+        if not tid or tid not in tournaments:
+            await callback.answer("Tournament not found.", show_alert=True)
+            return
+        from bot.services.solo_tournament_service import SoloTournamentService
+        t_obj = tournaments[tid]
+        t_obj["status"] = "completed"
+        t_obj["completed_at"] = time.time()
+        t_obj["countdown_end_time"] = None
+        task = SoloTournamentService._running_countdowns.pop(tid, None)
+        if task and not task.done():
+            task.cancel()
+        SoloTournamentService._clear_tournament_state(tid)
+        await db.save("tournaments", tournaments)
+        await callback.answer("🏁 Tournament marked as finished!", show_alert=True)
         return
 
     await callback.answer("Host command processed.")

@@ -1,8 +1,13 @@
+import html
 from typing import Optional, List
 from game_engine.models import MatchState, InningsState, BallEvent, MatchStatus
 from game_engine.commentary import CommentaryEngine
 
 _SEP = "──────────"
+
+
+def _esc(val: Optional[str]) -> str:
+    return html.escape(str(val or ""), quote=False)
 
 
 class ScoreboardFormatter:
@@ -56,7 +61,7 @@ class ScoreboardFormatter:
     @staticmethod
     def format_over_caption(match: MatchState, inn: InningsState, solo_note: Optional[str] = None) -> str:
         """Compact 2-3 line caption for over_summary.jpg & /score photos (image holds full visuals)."""
-        bat = inn.batsman_username.lstrip("@")
+        bat = _esc(inn.batsman_username.lstrip("@"))
         crr = ScoreboardFormatter._format_crr(inn.runs, inn.balls)
         if match.is_solo_rotation:
             ov = f"{match.solo_completed_overs}.{match.solo_over_balls}"
@@ -64,7 +69,7 @@ class ScoreboardFormatter:
         else:
             ov = ScoreboardFormatter._format_overs(inn.balls)
             team = match.team1_name if inn.innings_num == 1 else match.team2_name
-            label = f"{team} ({bat})" if team else bat
+            label = f"{_esc(team)} ({bat})" if team else bat
             lines = [f"📊 <b>{label}</b> — <b>{inn.runs}/{inn.wickets}</b> ({ov} Ov • CRR {crr})"]
 
         if not match.is_solo_rotation and match.current_innings == 2 and match.target is not None:
@@ -83,9 +88,9 @@ class ScoreboardFormatter:
     @staticmethod
     def format_match_caption(match: MatchState) -> str:
         """Concise 3-line highlight caption under match_scorecard.jpg."""
-        winner_clean = (match.winner_username or "Tie").lstrip("@")
-        res_clean = (match.result_text or "").replace("@", "")
-        motm = (match.motm_username or "").lstrip("@")
+        winner_clean = _esc((match.winner_username or "Tie").lstrip("@"))
+        res_clean = _esc((match.result_text or "").replace("@", ""))
+        motm = _esc((match.motm_username or "").lstrip("@"))
         lines = [f"🏆 <b>Winner:</b> <b>{winner_clean}</b>"]
         if res_clean:
             lines.append(f"📝 {res_clean}")
@@ -98,16 +103,16 @@ class ScoreboardFormatter:
         if match.is_solo_rotation:
             return ScoreboardFormatter._format_solo_rotation_scoreboard(match)
 
-        p1 = (match.player1_username or f"Player {match.player1_id}").lstrip("@")
-        p2 = (match.player2_username or f"Player {match.player2_id}").lstrip("@")
-        t1_label = f"{match.team1_name} ({p1})" if match.team1_name else p1
-        t2_label = f"{match.team2_name} ({p2})" if match.team2_name else p2
+        p1 = _esc((match.player1_username or f"Player {match.player1_id}").lstrip("@"))
+        p2 = _esc((match.player2_username or f"Player {match.player2_id}").lstrip("@"))
+        t1_label = f"{_esc(match.team1_name)} ({p1})" if match.team1_name else p1
+        t2_label = f"{_esc(match.team2_name)} ({p2})" if match.team2_name else p2
 
         def _fmt_inn(inn: Optional[InningsState], inn_num: int) -> str:
             if not inn:
                 return "Pending"
-            bat = inn.batsman_username.lstrip("@")
-            bowl = inn.bowler_username.lstrip("@")
+            bat = _esc(inn.batsman_username.lstrip("@"))
+            bowl = _esc(inn.bowler_username.lstrip("@"))
             ov = ScoreboardFormatter._format_overs(inn.balls)
             crr = ScoreboardFormatter._format_crr(inn.runs, inn.balls)
             block = (
@@ -118,7 +123,7 @@ class ScoreboardFormatter:
             if ov_line and match.current_innings == inn_num:
                 block += f"\n{ov_line}"
             if inn.is_completed:
-                block += f"\nStatus: {inn.dismissal_reason or 'Completed'}"
+                block += f"\nStatus: {_esc(inn.dismissal_reason or 'Completed')}"
             return block
 
         first_inn = match.first_innings
@@ -129,7 +134,7 @@ class ScoreboardFormatter:
 
         text = (
             f"{title}\n"
-            f"⚔️ <b>{t1_label}</b> vs <b>{t2_label}</b> ({match.round_name})\n"
+            f"⚔️ <b>{t1_label}</b> vs <b>{t2_label}</b> ({_esc(match.round_name)})\n"
             f"{_SEP}\n"
             f"1st Inn: {_fmt_inn(first_inn, 1)}\n\n"
             f"2nd Inn: {_fmt_inn(second_inn, 2)}\n"
@@ -143,7 +148,7 @@ class ScoreboardFormatter:
         text += f"⚡ <b>Status:</b> {status_display}"
 
         if match.status == MatchStatus.COMPLETED and match.result_text:
-            clean_res = match.result_text.replace("@", "")
+            clean_res = _esc(match.result_text.replace("@", ""))
             text += f"\n🏆 <b>Result:</b> {clean_res}"
 
         return text
@@ -151,8 +156,8 @@ class ScoreboardFormatter:
     @staticmethod
     def _format_solo_rotation_scoreboard(match: MatchState) -> str:
         inn = match.first_innings
-        bat_name = match.current_batsman_username.lstrip("@")
-        bowl_name = match.current_bowler_username.lstrip("@")
+        bat_name = _esc(match.current_batsman_username.lstrip("@"))
+        bowl_name = _esc(match.current_bowler_username.lstrip("@"))
         overs_str = f"{match.solo_completed_overs}.{match.solo_over_balls}"
         bat_runs = inn.runs if inn else 0
         bat_balls = inn.balls if inn else 0
@@ -167,7 +172,7 @@ class ScoreboardFormatter:
         for idx, p in enumerate(match.solo_roster):
             uid = str(p["user_id"])
             st = match.solo_player_stats.get(uid, {})
-            uname = p["username"].lstrip("@")
+            uname = _esc(p["username"].lstrip("@"))
             if match.status == MatchStatus.IN_PROGRESS and idx == match.solo_batsman_idx:
                 tag = "🏏"
             elif st.get("is_out"):
@@ -190,7 +195,7 @@ class ScoreboardFormatter:
             + "\n".join(lines)
         )
         if match.status == MatchStatus.COMPLETED and match.result_text:
-            text += f"\n\n🏆 <b>Result:</b> {match.result_text.replace('@', '')}"
+            text += f"\n\n🏆 <b>Result:</b> {_esc(match.result_text.replace('@', ''))}"
         return text
 
     @staticmethod
@@ -207,13 +212,13 @@ class ScoreboardFormatter:
                 prefix = medals[i] if i < 3 else f"{i + 1}."
                 sr = f"{(p['runs'] / p['balls']) * 100:.1f}" if p["balls"] > 0 else "0.0"
                 standings_lines.append(
-                    f"{prefix} <b>{p['username'].lstrip('@')}</b>: <b>{p['runs']}</b> ({p['balls']}b) • SR {sr} • "
+                    f"{prefix} <b>{_esc(p['username'].lstrip('@'))}</b>: <b>{p['runs']}</b> ({p['balls']}b) • SR {sr} • "
                     f"Bowl {p['wickets_taken']}/{p['runs_conceded']}"
                 )
-            winner_clean = (match.winner_username or "Champion").lstrip("@")
-            res_clean = (match.result_text or "").replace("@", "")
+            winner_clean = _esc((match.winner_username or "Champion").lstrip("@"))
+            res_clean = _esc((match.result_text or "").replace("@", ""))
             motm_line = (
-                f"\n🏅 <b>Man of the Match:</b> <b>{match.motm_username.lstrip('@')}</b>"
+                f"\n🏅 <b>Man of the Match:</b> <b>{_esc(match.motm_username.lstrip('@'))}</b>"
                 if match.motm_username
                 else ""
             )
@@ -231,7 +236,7 @@ class ScoreboardFormatter:
             if not inn:
                 return f"{label}: Did not bat"
             sr = f"{(inn.runs / inn.balls) * 100:.1f}" if inn.balls > 0 else "0.0"
-            b_name = inn.batsman_username.lstrip("@")
+            b_name = _esc(inn.batsman_username.lstrip("@"))
             return (
                 f"<b>{b_name}</b>: <b>{inn.runs}/{inn.wickets}</b> ({inn.balls}b) • "
                 f"SR {sr} • 4s: <b>{inn.fours}</b> • 6s: <b>{inn.sixes}</b>"
@@ -254,16 +259,16 @@ class ScoreboardFormatter:
             p2_score += 20
 
         if match.motm_username:
-            motm = match.motm_username.lstrip("@")
+            motm = _esc(match.motm_username.lstrip("@"))
         else:
-            motm = (match.player1_username if p1_score >= p2_score else match.player2_username).lstrip("@")
+            motm = _esc((match.player1_username if p1_score >= p2_score else match.player2_username).lstrip("@"))
 
-        p1_clean = match.player1_username.lstrip("@")
-        p2_clean = match.player2_username.lstrip("@")
-        t1_head = f"{match.team1_name} ({p1_clean})" if match.team1_name else p1_clean
-        t2_head = f"{match.team2_name} ({p2_clean})" if match.team2_name else p2_clean
-        winner_clean = (match.winner_username or "Tie").lstrip("@")
-        res_clean = (match.result_text or "").replace("@", "")
+        p1_clean = _esc(match.player1_username.lstrip("@"))
+        p2_clean = _esc(match.player2_username.lstrip("@"))
+        t1_head = f"{_esc(match.team1_name)} ({p1_clean})" if match.team1_name else p1_clean
+        t2_head = f"{_esc(match.team2_name)} ({p2_clean})" if match.team2_name else p2_clean
+        winner_clean = _esc((match.winner_username or "Tie").lstrip("@"))
+        res_clean = _esc((match.result_text or "").replace("@", ""))
 
         return (
             f"📋 <b>MATCH SUMMARY</b>\n"
@@ -283,8 +288,10 @@ class ScoreboardFormatter:
         match: MatchState,
         recent_runs: Optional[List[int]] = None,
     ) -> str:
-        batsman = ball.batsman_username.lstrip("@")
-        bowler = ball.bowler_username.lstrip("@")
+        batsman_raw = ball.batsman_username.lstrip("@")
+        bowler_raw = ball.bowler_username.lstrip("@")
+        batsman = _esc(batsman_raw)
+        bowler = _esc(bowler_raw)
         current_inn = match.second_innings if ball.innings_num == 2 else match.first_innings
         if match.is_solo_rotation:
             bat_stat = match.solo_player_stats.get(str(ball.batsman_id), {})
@@ -294,8 +301,8 @@ class ScoreboardFormatter:
         prev_runs = max(0, new_runs - ball.runs_scored)
 
         comm = CommentaryEngine.generate_ball_commentary(
-            batsman_username=batsman,
-            bowler_username=bowler,
+            batsman_username=batsman_raw,
+            bowler_username=bowler_raw,
             runs_scored=ball.runs_scored,
             is_wicket=ball.is_wicket,
             prev_runs=prev_runs,

@@ -1028,3 +1028,161 @@ async def test_fast_concurrent_gameplay_and_cached_media_paths():
         dm_msg.reply.assert_awaited_once()
     finally:
         GameService.cleanup_match_cache(m.match_id)
+
+
+@pytest.mark.asyncio
+async def test_tie_timer_super_over_paused_recovery_and_html_escaping():
+    import uuid
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from bot.handlers.player_handlers import _build_history_text, on_leaderboard_image
+    from bot.services.game_service import GameService
+    from bot.services.stats_service import StatsService
+    from database.json_manager import db
+    from game_engine.commentary import CommentaryEngine
+    from game_engine.models import InningsState, MatchState, MatchStatus
+    from game_engine.scoreboard import ScoreboardFormatter
+
+    mid_paused = f"m_paused_{uuid.uuid4().hex[:6]}"
+    mid_tied = f"m_tied_{uuid.uuid4().hex[:6]}"
+    mid_solo = f"m_solo_{uuid.uuid4().hex[:6]}"
+
+    try:
+        # 1. HTML escaping protects usernames with <, >, & in scoreboard and commentary
+        evil_match = MatchState(
+            match_id="m_html_esc",
+            player1_id=101,
+            player1_username="<Bat&1>",
+            player2_id=102,
+            player2_username="<Bowl&2>",
+            current_batsman_id=101,
+            current_batsman_username="<Bat&1>",
+            current_bowler_id=102,
+            current_bowler_username="<Bowl&2>",
+            first_innings=InningsState(
+                innings_id="i1", innings_num=1,
+                batsman_id=101, batsman_username="<Bat&1>",
+                bowler_id=102, bowler_username="<Bowl&2>",
+                runs=12, balls=3,
+            ),
+            status=MatchStatus.IN_PROGRESS,
+        )
+        sb_html = ScoreboardFormatter.format_live_scoreboard(evil_match)
+        assert "&lt;Bat&amp;1&gt;" in sb_html
+        assert "<Bat&1>" not in sb_html
+        comm = CommentaryEngine.generate_ball_commentary("<Bat&1>", "<Bowl&2>", 6, False, 0, 6, 1)["commentary"]
+        assert "&lt;Bat&amp;1&gt;" in comm or "&lt;Bowl&amp;2&gt;" in comm
+        assert "<Bat&1>" not in comm and "<Bowl&2>" not in comm
+
+        # 2. recover_active_matches restores PAUSED matches & save_match pops COMPLETED matches
+        paused_match = MatchState(
+            match_id=mid_paused,
+            player1_id=201,
+            player1_username="PauseP1",
+            player2_id=202,
+            player2_username="PauseP2",
+            current_batsman_id=201,
+            current_batsman_username="PauseP1",
+            current_bowler_id=202,
+            current_bowler_username="PauseP2",
+            status=MatchStatus.PAUSED,
+        )
+        await GameService.save_match(paused_match)
+        assert mid_paused in GameService.active_matches
+        GameService.active_matches.pop(mid_paused, None)
+        await GameService.recover_active_matches()
+        assert mid_paused in GameService.active_matches
+
+        paused_match.status = MatchStatus.COMPLETED
+        await GameService.save_match(paused_match)
+        assert mid_paused not in GameService.active_matches
+
+        # 3. _turn_timer_worker starts Super Over on 2nd-innings tie
+        tied_match = GameService.active_matches[mid_tied] = MatchState(
+            match_id=mid_tied,
+            player1_id=301,
+            player1_username="TieP1",
+            player2_id=302,
+            player2_username="TieP2",
+            current_innings=2,
+            current_batsman_id=302,
+            current_batsman_username="TieP2",
+            current_bowler_id=301,
+            current_bowler_username="TieP1",
+            pending_bowler_number=4,
+            group_chat_id=-100444555,
+            status=MatchStatus.IN_PROGRESS,
+            first_innings=InningsState(
+                innings_id="ti1", innings_num=1,
+                batsman_id=301, batsman_username="TieP1",
+                bowler_id=302, bowler_username="TieP2",
+                runs=0, balls=6, is_completed=True,
+            ),
+            second_innings=InningsState(
+                innings_id="ti2", innings_num=2,
+                batsman_id=302, batsman_username="TieP2",
+                bowler_id=301, bowler_username="TieP1",
+                runs=4, balls=5, target=1,
+            ),
+            target=1,
+        )
+        tied_match.player_warnings["302"] = 2  # Next timeout (-6 clamped to 0) causes dismissal -> tie at 0 vs 0
+        mock_bot = MagicMock()
+        mock_bot.send_message = AsyncMock(return_value=MagicMock(message_id=501))
+        mock_bot.send_animation = AsyncMock(return_value=MagicMock(message_id=502))
+        mock_bot.delete_message = AsyncMock()
+        mock_bot._me = MagicMock(username="TestBot")
+
+        async def fast_sleep(_sec):
+            return None
+
+        with patch("bot.services.game_service.asyncio.sleep", side_effect=fast_sleep), \
+             patch.object(GameService, "prompt_bowler", AsyncMock()) as p_bowl:
+            await GameService._turn_timer_worker(mid_tied, "batsman", mock_bot, timeout_seconds=1)
+            assert tied_match.is_super_over is True
+            assert tied_match.status == MatchStatus.IN_PROGRESS
+            p_bowl.assert_awaited()
+
+        # 4. _build_history_text includes Solo Rotation matches and escapes text
+        matches_db = await db.load("matches")
+        matches_db[mid_solo] = {
+            "match_id": mid_solo,
+            "player1_id": 401,
+            "player1_username": "SoloA",
+            "player2_id": 402,
+            "player2_username": "SoloB",
+            "is_solo_rotation": True,
+            "solo_player_stats": {"499": {"runs": 18, "balls": 6}},
+            "result_text": "Won by <Champ&1>",
+            "created_at": 9999999999.0,
+        }
+        await db.save("matches", matches_db)
+        hist = await _build_history_text(499)
+        assert "Won by &lt;Champ&amp;1&gt;" in hist
+
+        # 5. StatsService.refresh_leaderboards tolerates malformed dict entries & on_leaderboard_image supports high/winpct/streak
+        stats_db = await db.load("statistics")
+        stats_db["bad_metadata_key"] = "not_a_dict"
+        await db.save("statistics", stats_db)
+        try:
+            lb = await StatsService.refresh_leaderboards(max_age=0.0)
+            assert "highest_score" in lb
+        finally:
+            stats_db = await db.load("statistics")
+            stats_db.pop("bad_metadata_key", None)
+            await db.save("statistics", stats_db)
+
+        for cat_key, exp_title in (("high", "HIGHEST SCORE"), ("winpct", "BEST WIN %"), ("streak", "LONGEST STREAK")):
+            cb = MagicMock()
+            cb.data = f"lb_img:{cat_key}"
+            cb.message = MagicMock(chat=MagicMock(id=-100444555))
+            cb.answer = AsyncMock()
+            with patch("bot.services.media_service.MediaService.send_generated_image", AsyncMock()) as send_img:
+                await on_leaderboard_image(cb, mock_bot)
+                assert exp_title in send_img.call_args[0][4]
+    finally:
+        for mid in (mid_paused, mid_tied, mid_solo):
+            GameService.cleanup_match_cache(mid)
+        m_all = await db.load("matches")
+        for mid in (mid_paused, mid_tied, mid_solo):
+            m_all.pop(mid, None)
+        await db.save("matches", m_all)

@@ -49,7 +49,7 @@ async def cancel_match(match_id: str, auth: dict = Depends(verify_token)):
     await db.save("matches", matches)
 
     from bot.services.game_service import GameService
-    GameService.active_matches.pop(match_id, None)
+    GameService.cleanup_match_cache(match_id)
 
     await db.append("audit_logs", {
         "actor": auth.get("sub", "admin"),
@@ -73,7 +73,7 @@ async def override_match(match_id: str, req: OverrideMatchRequest, auth: dict = 
     await db.save("matches", matches)
 
     from bot.services.game_service import GameService
-    GameService.active_matches.pop(match_id, None)
+    GameService.cleanup_match_cache(match_id)
 
     await db.append("audit_logs", {
         "actor": auth.get("sub", "admin"),

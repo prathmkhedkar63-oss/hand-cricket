@@ -1,4 +1,5 @@
 import asyncio
+import html
 import inspect
 import os
 import time
@@ -45,6 +46,8 @@ async def _resolve_target_user(message: Message):
 
 @router.message(Command("administrator"))
 async def cmd_administrator(message: Message):
+    if not message.from_user:
+        return
     if not await is_admin(message.from_user.id, message.from_user.username):
         await message.answer("🚫 Access denied. Only Bot Admins can promote administrators.")
         return
@@ -78,6 +81,8 @@ async def cmd_administrator(message: Message):
 
 @router.message(Command("revoke_admin"))
 async def cmd_revoke_admin(message: Message):
+    if not message.from_user:
+        return
     if not await is_admin(message.from_user.id, message.from_user.username):
         await message.answer("🚫 Access denied. Only Bot Admins can revoke admin rights.")
         return
@@ -122,6 +127,8 @@ async def cmd_revoke_admin(message: Message):
 
 @router.message(Command("messege_push", "message_push"))
 async def cmd_messege_push(message: Message, bot: Bot):
+    if not message.from_user:
+        return
     if not await is_admin(message.from_user.id, message.from_user.username):
         await message.answer("🚫 Access denied. Only Bot Admins can push broadcast messages.")
         return
@@ -574,19 +581,21 @@ async def cmd_start_solo(message: Message, bot: Bot):
     Triggers the 120-second automated solo tournament countdown.
     Automatically detects the tournament for this group if none specified.
     """
+    if not message.from_user:
+        return
     if not await is_admin(message.from_user.id, message.from_user.username):
         return
 
     tournaments = await db.load("tournaments")
-    args = message.text.split()
+    args = (message.text or "").split()
     t_id = None
 
     if len(args) >= 2:
         t_id = args[1]
     else:
-        # If in a group, look for active solo tournament for this group
+        # If in a group, look for active solo tournament for this group (most recent first)
         if message.chat.type in ["group", "supergroup"]:
-            for tid, t in tournaments.items():
+            for tid, t in reversed(list(tournaments.items())):
                 if t.get("mode") == "solo" and t.get("status") in ["registration", "countdown"] and t.get("group_chat_id") == message.chat.id:
                     t_id = tid
                     break
@@ -611,16 +620,18 @@ async def cmd_start_solo(message: Message, bot: Bot):
 
 @router.message(Command("cancelsolo"))
 async def cmd_cancel_solo(message: Message, bot: Bot):
+    if not message.from_user:
+        return
     if not await is_admin(message.from_user.id, message.from_user.username):
         return
 
     tournaments = await db.load("tournaments")
-    args = message.text.split()
+    args = (message.text or "").split()
     t_id = None
     if len(args) >= 2:
         t_id = args[1]
     elif message.chat.type in ["group", "supergroup"]:
-        for tid, t in tournaments.items():
+        for tid, t in reversed(list(tournaments.items())):
             if t.get("mode") == "solo" and t.get("status") == "countdown" and t.get("group_chat_id") == message.chat.id:
                 t_id = tid
                 break
@@ -634,6 +645,8 @@ async def cmd_cancel_solo(message: Message, bot: Bot):
 
 @router.message(Command("players"))
 async def cmd_admin_players(message: Message):
+    if not message.from_user:
+        return
     if not await is_admin(message.from_user.id, message.from_user.username):
         return
 
@@ -641,13 +654,16 @@ async def cmd_admin_players(message: Message):
     stats = await db.load("statistics")
     text = f"👥 <b>REGISTERED PLAYERS ({len(users)})</b>\n\n"
     for idx, (uid, u) in enumerate(list(users.items())[:15], 1):
-        s = stats.get(uid, {})
+        s = stats.get(uid, {}) if isinstance(stats, dict) else {}
         status = "🚫 Banned" if u.get("is_banned") else "✅ Active"
-        text += f"{idx}. @{u.get('username')} (ID: <code>{uid}</code>) - {s.get('matches_won', 0)}W/{s.get('matches_played', 0)}M [{status}]\n"
+        uname = html.escape(str(u.get("username") or uid))
+        text += f"{idx}. @{uname} (ID: <code>{html.escape(str(uid))}</code>) - {s.get('matches_won', 0)}W/{s.get('matches_played', 0)}M [{status}]\n"
     await message.answer(text, parse_mode="HTML")
 
 @router.message(Command("hosts"))
 async def cmd_admin_hosts(message: Message):
+    if not message.from_user:
+        return
     if not await is_admin(message.from_user.id, message.from_user.username):
         return
 
@@ -658,11 +674,14 @@ async def cmd_admin_hosts(message: Message):
     else:
         for idx, (uid, h) in enumerate(hosts.items(), 1):
             status = "Authorized" if h.get("is_active", True) else "Revoked"
-            text += f"{idx}. @{h.get('username')} (ID: <code>{uid}</code>) - [{status}]\n"
+            uname = html.escape(str(h.get("username") or uid))
+            text += f"{idx}. @{uname} (ID: <code>{html.escape(str(uid))}</code>) - [{status}]\n"
     await message.answer(text, parse_mode="HTML")
 
 @router.message(Command("matches"))
 async def cmd_admin_matches(message: Message):
+    if not message.from_user:
+        return
     if not await is_admin(message.from_user.id, message.from_user.username):
         return
 
@@ -672,11 +691,16 @@ async def cmd_admin_matches(message: Message):
         text += "No matches recorded yet."
     else:
         for idx, (mid, m) in enumerate(list(matches.items())[-10:], 1):
-            text += f"{idx}. <code>{mid}</code>: @{m.get('player1_username')} vs @{m.get('player2_username')} [{m.get('status').upper()}]\n"
+            p1 = html.escape(str(m.get("player1_username") or "Player 1"))
+            p2 = html.escape(str(m.get("player2_username") or "Player 2"))
+            st = html.escape(str(m.get("status") or "unknown").upper())
+            text += f"{idx}. <code>{html.escape(str(mid))}</code>: @{p1} vs @{p2} [{st}]\n"
     await message.answer(text, parse_mode="HTML")
 
 @router.message(Command("systemstats"))
 async def cmd_systemstats(message: Message):
+    if not message.from_user:
+        return
     if not await is_admin(message.from_user.id, message.from_user.username):
         return
 
@@ -685,6 +709,8 @@ async def cmd_systemstats(message: Message):
 
 @router.callback_query(F.data.startswith("admin:"))
 async def on_admin_callback(callback: CallbackQuery):
+    if not callback.from_user:
+        return
     if not await is_admin(callback.from_user.id, callback.from_user.username):
         await callback.answer("Unauthorized.", show_alert=True)
         return
@@ -692,7 +718,7 @@ async def on_admin_callback(callback: CallbackQuery):
     action = callback.data.split(":")[1]
     if action == "backup":
         path = await db.create_backup("admin_manual")
-        await callback.answer(f"Backup created: {path.split('/')[-1]}", show_alert=True)
+        await callback.answer(f"Backup created: {os.path.basename(path)}", show_alert=True)
     elif action == "systemstats":
         users = await db.load("users")
         matches = await db.load("matches")
@@ -705,9 +731,49 @@ async def on_admin_callback(callback: CallbackQuery):
         hosts = await db.load("hosts")
         await callback.message.reply(f"Total authorized hosts: {len(hosts)}. Use /hosts to list.", parse_mode="HTML")
         await callback.answer()
+    elif action == "tournaments":
+        tournaments = await db.load("tournaments")
+        recent = list(reversed(list(tournaments.items())))[:8] if isinstance(tournaments, dict) else []
+        lines = [f"🏆 <b>TOURNAMENTS ({len(tournaments)}):</b>\n"]
+        if not recent:
+            lines.append("No tournaments recorded yet.")
+        else:
+            for tid, t in recent:
+                t_name = html.escape(str(t.get("name") or tid))
+                t_mode = html.escape(str(t.get("mode") or "host").upper())
+                t_st = html.escape(str(t.get("status") or "unknown").upper())
+                lines.append(f"• <b>{t_name}</b> (<code>{html.escape(str(tid))}</code>) [{t_mode} • {t_st}]")
+        await callback.message.reply("\n".join(lines), parse_mode="HTML")
+        await callback.answer()
     elif action == "matches":
         matches = await db.load("matches")
         await callback.message.reply(f"Total matches: {len(matches)}. Use /matches to list.", parse_mode="HTML")
+        await callback.answer()
+    elif action == "settings":
+        s = await db.load("settings")
+        text = (
+            f"⚙️ <b>SYSTEM SETTINGS</b>\n\n"
+            f"• Bot Enabled: <b>{s.get('bot_enabled', True)}</b>\n"
+            f"• Maintenance Mode: <b>{s.get('maintenance_mode', False)}</b>\n"
+            f"• Solo Mode: <b>{s.get('solo_mode_enabled', True)}</b>\n"
+            f"• Host Mode: <b>{s.get('host_mode_enabled', True)}</b>\n"
+            f"• Turn Timeout: <b>{s.get('turn_timeout_seconds', 60)}s</b>"
+        )
+        await callback.message.reply(text, parse_mode="HTML")
+        await callback.answer()
+    elif action == "audit":
+        logs = await db.load("audit_logs")
+        recent = logs[-10:] if isinstance(logs, list) else []
+        lines = [f"📜 <b>RECENT AUDIT LOGS ({len(recent)}):</b>\n"]
+        if not recent:
+            lines.append("No audit events logged yet.")
+        else:
+            for entry in reversed(recent):
+                act = html.escape(str(entry.get("action") or "event"))
+                actor = html.escape(str(entry.get("actor") or entry.get("actor_id") or "system"))
+                tgt = html.escape(str(entry.get("target") or "-"))
+                lines.append(f"• <b>{act}</b> by @{actor} → <code>{tgt}</code>")
+        await callback.message.reply("\n".join(lines), parse_mode="HTML")
         await callback.answer()
     else:
         await callback.answer(f"Admin action: {action}")

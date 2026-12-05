@@ -361,3 +361,68 @@ async def test_start_bot_single_system_health_check():
     finally:
         db.database_url = old_url
         db._pg_failed = old_failed
+
+
+@pytest.mark.asyncio
+async def test_cmd_bot_mention_parsing_and_rate_limit_resilience():
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from aiogram.types import Message
+    from bot.handlers.host_handlers import resolve_player
+    from bot.handlers.player_handlers import cmd_toss, _active_tosses
+    from bot.handlers.admin_handlers import on_admin_callback
+    from bot.middlewares.rate_limit_middleware import RateLimitMiddleware
+    from config.settings import settings
+    from database.json_manager import db
+
+    # 1. /cmd@BotName without extra args does NOT resolve the bot username as a player
+    msg = MagicMock(spec=Message)
+    msg.reply_to_message = None
+    assert await resolve_player(msg, "/add_a@IPL_CS_BOT") == []
+    with_player = await resolve_player(msg, "/add_a@IPL_CS_BOT @RealPlayerX")
+    assert len(with_player) == 1 and with_player[0][1] == "RealPlayerX"
+
+    # Cleanup synthetic user created by resolve_player
+    users = await db.load("users")
+    for k in [k for k, u in users.items() if isinstance(u, dict) and u.get("username") == "RealPlayerX"]:
+        users.pop(k, None)
+    await db.save("users", users)
+
+    # 2. /toss@BotName does NOT treat BotName as opponent
+    toss_msg = MagicMock()
+    toss_msg.from_user = MagicMock(id=50101, username="TossCaller", full_name="TossCaller", first_name="TossCaller", last_name=None)
+    toss_msg.chat = MagicMock(id=-100881234, type="private")
+    toss_msg.text = "/toss@IPL_CS_BOT"
+    toss_msg.reply_to_message = None
+    toss_msg.answer = AsyncMock()
+    await cmd_toss(toss_msg)
+    tid_toss = list(_active_tosses.keys())[-1]
+    assert _active_tosses[tid_toss]["opp_name"] is None
+    _active_tosses.pop(tid_toss, None)
+
+    # 3. RateLimitMiddleware absorbs reply/answer exceptions without propagating
+    rl = RateLimitMiddleware(limit_seconds=5.0, flood_count=2, flood_window=5.0, mute_seconds=10.0)
+    handler = AsyncMock(return_value="ok")
+    spam_msg = MagicMock(spec=Message)
+    spam_msg.text = "hello"
+    spam_msg.reply = AsyncMock(side_effect=RuntimeError("Forbidden: bot was blocked"))
+    data = {"event_from_user": MagicMock(id=990077)}
+    await rl(handler, spam_msg, data)
+    # Trigger cooldown/mute notice error path
+    await rl(handler, spam_msg, data)
+    rl.muted_until[990077] = rl.user_last_action[990077] + 10.0
+    await rl(handler, spam_msg, data)
+
+    # 4. Admin callbacks for tournaments, settings, audit, and Windows-safe backup basename
+    with patch("bot.handlers.admin_handlers.db.create_backup", AsyncMock(return_value=r"C:\backups\admin_manual_123.zip")):
+        for act in ("backup", "tournaments", "settings", "audit"):
+            cb = MagicMock()
+            cb.from_user = MagicMock(id=999001, username=settings.SUPER_ADMIN_USERNAME.lstrip("@"))
+            cb.data = f"admin:{act}"
+            cb.message = MagicMock(reply=AsyncMock())
+            cb.answer = AsyncMock()
+            await on_admin_callback(cb)
+            if act == "backup":
+                assert cb.answer.call_args[0][0] == "Backup created: admin_manual_123.zip"
+            else:
+                cb.message.reply.assert_awaited_once()
+                cb.answer.assert_awaited_once()

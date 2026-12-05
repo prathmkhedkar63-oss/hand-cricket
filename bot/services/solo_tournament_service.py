@@ -1,4 +1,5 @@
 import asyncio
+import html
 import time
 import logging
 from typing import Optional, Dict, Any, List, Tuple
@@ -48,17 +49,28 @@ class SoloTournamentService:
 
     @staticmethod
     def build_countdown_caption(t: Dict[str, Any], participants: List[Dict[str, Any]], time_str: str) -> str:
-        player_lines = "\n".join(
-            [f"{i}. {format_user_tag(p['user_id'], p['username'])}" for i, p in enumerate(participants, 1)]
-        ) or "None yet"
-        return (
+        t_name = html.escape(str(t["name"]), quote=False)
+        header = (
             f"🏏 <b>JPL CRICKET BOT • SOLO TOURNAMENT</b>\n\n"
-            f"🏆 <b>{t['name']}</b>\n"
+            f"🏆 <b>{t_name}</b>\n"
             f"🔢 Numbers: <b>1 to 6</b> | ⏱️ Turn Timer: <b>60s</b>\n"
             f"👥 Joined Players (<b>{len(participants)}</b>):\n"
-            f"{player_lines}\n\n"
-            f"⏳ Starts in: <b>{time_str}</b>"
         )
+        footer = f"\n\n⏳ Starts in: <b>{time_str}</b>"
+        raw_lines = [f"{i}. {format_user_tag(p['user_id'], p['username'])}" for i, p in enumerate(participants, 1)]
+        if not raw_lines:
+            return f"{header}None yet{footer}"
+
+        kept: List[str] = []
+        used = len(header) + len(footer)
+        for idx, line in enumerate(raw_lines):
+            reserve = 32 if idx < len(raw_lines) - 1 else 0
+            if used + len(line) + 1 + reserve > 1000 and kept:
+                kept.append(f"<i>...and {len(raw_lines) - idx} more player(s)</i>")
+                break
+            kept.append(line)
+            used += len(line) + 1
+        return header + "\n".join(kept) + footer
 
     @classmethod
     async def _do_refresh_countdown_message(cls, tournament_id: str, bot_instance) -> bool:
@@ -227,15 +239,17 @@ class SoloTournamentService:
         if task and not task.done():
             task.cancel()
 
-        try:
-            actor_clean = (actor_username or str(actor_id)).lstrip("@")
-            await bot_instance.send_message(
-                chat_id=t["group_chat_id"],
-                text=f"⚡ <b>FORCE START!</b>\n🏆 <b>{t['name']}</b> launched early by <b>{actor_clean}</b>.",
-                parse_mode="HTML"
-            )
-        except Exception as e:
-            logger.error(f"Failed to send force start notice: {e}")
+        if t.get("group_chat_id"):
+            try:
+                actor_clean = html.escape((actor_username or str(actor_id)).lstrip("@"), quote=False)
+                t_name = html.escape(str(t["name"]), quote=False)
+                await bot_instance.send_message(
+                    chat_id=t["group_chat_id"],
+                    text=f"⚡ <b>FORCE START!</b>\n🏆 <b>{t_name}</b> launched early by <b>{actor_clean}</b>.",
+                    parse_mode="HTML"
+                )
+            except Exception as e:
+                logger.error(f"Failed to send force start notice: {e}")
 
         await cls._launch_solo_tournament(tournament_id, bot_instance)
         return True, "Tournament force started!"
@@ -277,7 +291,9 @@ class SoloTournamentService:
         now = time.time()
         for t_id, t in tournaments.items():
             if t.get("mode") == "solo" and t.get("status") == "countdown":
-                end_time = t.get("countdown_end_time", 0)
+                if not t.get("group_chat_id"):
+                    continue
+                end_time = t.get("countdown_end_time") or 0
                 if end_time > now:
                     logger.info(f"Recovering solo tournament countdown for {t_id}. Remaining: {int(end_time - now)}s")
                     task = asyncio.create_task(cls._countdown_worker(t_id, bot_instance, t["group_chat_id"]))
@@ -300,7 +316,7 @@ class SoloTournamentService:
                 if not t or t.get("status") != "countdown":
                     break
 
-                end_time = t.get("countdown_end_time", 0)
+                end_time = t.get("countdown_end_time") or 0
                 remaining = int(end_time - time.time())
 
                 if remaining <= 0:
@@ -378,7 +394,12 @@ class SoloTournamentService:
         await cls._cleanup_reminders(tournament_id, bot_instance)
         tournaments = await db.load("tournaments")
         t = tournaments.get(tournament_id)
-        if not t:
+        if not t or t.get("status") not in ["registration", "countdown"]:
+            return
+        if not t.get("group_chat_id"):
+            t["status"] = "registration"
+            t["countdown_end_time"] = None
+            await db.save("tournaments", tournaments)
             return
 
         participants = await TournamentService.get_tournament_participants(tournament_id)
