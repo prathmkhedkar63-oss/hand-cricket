@@ -89,6 +89,23 @@ async def test_webhook_broadcast_and_backup_download():
             assert good_wh.json()["ok"] is True
             mock_dp.feed_update.assert_awaited_once()
 
+            # Slow update handler must not block Telegram webhook ACK beyond ~25ms timeout
+            import asyncio
+            import time
+            async def slow_feed(*args, **kwargs):
+                await asyncio.sleep(0.15)
+            mock_dp.feed_update = AsyncMock(side_effect=slow_feed)
+            t0 = time.perf_counter()
+            slow_wh = await ac.post(
+                settings.WEBHOOK_PATH,
+                json={"update_id": 43},
+                headers={"X-Telegram-Bot-Api-Secret-Token": "secret-xyz"},
+            )
+            elapsed = time.perf_counter() - t0
+            assert slow_wh.status_code == 200
+            assert elapsed < 0.09
+            await asyncio.sleep(0.18)
+
             # 3. Admin Login -> Broadcast & JSON Backup Download
             login_res = await ac.post("/api/auth/login", json={
                 "username": settings.ADMIN_USERNAME,

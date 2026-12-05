@@ -1,3 +1,4 @@
+import asyncio
 import gc
 import io
 import logging
@@ -18,11 +19,13 @@ VIDEOS_DIR = ROOT_DIR / "assets" / "videos"
 class MediaService:
     """
     Sends pre-generated lightweight JPEG banners and MP4 clips, caching Telegram
-    file_ids so every subsequent send uses 0 upload bandwidth.
+    file_ids (both in-memory and persisted in settings DB) so restarts reuse 0 bandwidth.
     """
     _file_id_cache: Dict[str, str] = {}
     _video_file_id_cache: Dict[str, str] = {}
     _video_path_cache: Dict[str, Optional[Path]] = {}
+    _hydrated_bot_id: Optional[int] = None
+    _bg_persist_tasks: set = set()
     _avatar_cache: "OrderedDict[int, Tuple[float, bytes]]" = OrderedDict()
     MAX_AVATAR_CACHE: int = 24
     AVATAR_TTL_SECONDS: int = 900  # 15 minutes
@@ -39,13 +42,73 @@ class MediaService:
         while len(cls._avatar_cache) > cls.MAX_AVATAR_CACHE:
             cls._avatar_cache.popitem(last=False)
             removed += 1
-        if len(cls._file_id_cache) > 64:
+        if len(cls._file_id_cache) > 256:
             cls._file_id_cache.clear()
-        if len(cls._video_file_id_cache) > 64:
+        if len(cls._video_file_id_cache) > 256:
             cls._video_file_id_cache.clear()
         if force_gc or removed > 0:
             gc.collect()
         return removed
+
+    @classmethod
+    async def _ensure_file_ids_hydrated(cls, bot: Optional[Bot]) -> None:
+        bot_id = getattr(bot, "id", None)
+        if not isinstance(bot_id, int) or cls._hydrated_bot_id == bot_id:
+            return
+        cls._hydrated_bot_id = bot_id
+        try:
+            from database.json_manager import db
+            sys_settings = await db.load("settings")
+            stored = sys_settings.get("media_file_ids")
+            if not isinstance(stored, dict):
+                return
+            prefix = f"{bot_id}:"
+            for full_key, fid in stored.items():
+                if not (isinstance(full_key, str) and full_key.startswith(prefix) and isinstance(fid, str) and fid):
+                    continue
+                parts = full_key.split(":", 3)
+                if len(parts) != 4:
+                    continue
+                _, kind, name, expected_sz = parts
+                if kind == "img":
+                    p = cls.IMAGES.get(name)
+                    if p and p.exists() and str(p.stat().st_size) == expected_sz:
+                        cls._file_id_cache.setdefault(name, fid)
+                elif kind == "vid":
+                    p = cls._resolve_video_path(name)
+                    if p and str(p.stat().st_size) == expected_sz:
+                        cls._video_file_id_cache.setdefault(name, fid)
+        except Exception:
+            pass
+
+    @classmethod
+    def _schedule_persist_file_id(cls, bot: Optional[Bot], kind: str, name: str, path: Optional[Path], fid: str) -> None:
+        bot_id = getattr(bot, "id", None)
+        if not (isinstance(bot_id, int) and path and fid):
+            return
+        try:
+            size_str = str(path.stat().st_size)
+        except OSError:
+            return
+        full_key = f"{bot_id}:{kind}:{name}:{size_str}"
+
+        async def _persist() -> None:
+            try:
+                from database.json_manager import db
+                sys_settings = await db.load("settings")
+                bucket = sys_settings.setdefault("media_file_ids", {})
+                if bucket.get(full_key) != fid:
+                    bucket[full_key] = fid
+                    await db.save("settings", sys_settings)
+            except Exception:
+                pass
+
+        try:
+            task = asyncio.create_task(_persist())
+            cls._bg_persist_tasks.add(task)
+            task.add_done_callback(cls._bg_persist_tasks.discard)
+        except RuntimeError:
+            pass
 
     @classmethod
     async def get_user_avatar_bytes(cls, bot: Optional[Bot], user_id: int) -> Optional[bytes]:
@@ -134,33 +197,38 @@ class MediaService:
         Sends an image + caption to a chat using cached file_id when available.
         Falls back cleanly to plain text if image is missing or send_photo fails.
         """
+        await cls._ensure_file_ids_hydrated(bot)
         img_path = cls.IMAGES.get(image_key)
         cached_id = cls._file_id_cache.get(image_key)
+        has_file = bool(img_path and img_path.exists())
 
-        if cached_id or (img_path and img_path.exists()):
-            photo = cached_id or FSInputFile(str(img_path))
+        if cached_id or has_file:
             safe_cap, overflow = cls._safe_html_caption(caption)
-            try:
-                msg = await bot.send_photo(
-                    chat_id=chat_id,
-                    photo=photo,
-                    caption=safe_cap,
-                    reply_markup=reply_markup if not overflow else None,
-                    parse_mode="HTML"
-                )
-                # Cache Telegram's file_id after first upload for zero-bandwidth reuse
-                if not cached_id and getattr(msg, "photo", None):
-                    fid = getattr(msg.photo[-1], "file_id", None)
-                    if isinstance(fid, str) and fid:
-                        cls._file_id_cache[image_key] = fid
-                if overflow:
-                    try:
-                        await bot.send_message(chat_id=chat_id, text=overflow, reply_markup=reply_markup, parse_mode="HTML")
-                    except Exception:
-                        pass
-                return msg
-            except Exception as e:
-                logger.warning(f"send_photo fallback to text ({image_key}): {e}")
+            attempts = ([cached_id] if cached_id else []) + ([FSInputFile(str(img_path))] if has_file else [])
+            for photo in attempts:
+                try:
+                    msg = await bot.send_photo(
+                        chat_id=chat_id,
+                        photo=photo,
+                        caption=safe_cap,
+                        reply_markup=reply_markup if not overflow else None,
+                        parse_mode="HTML"
+                    )
+                    if not isinstance(photo, str) and getattr(msg, "photo", None):
+                        fid = getattr(msg.photo[-1], "file_id", None)
+                        if isinstance(fid, str) and fid:
+                            cls._file_id_cache[image_key] = fid
+                            cls._schedule_persist_file_id(bot, "img", image_key, img_path, fid)
+                    if overflow:
+                        try:
+                            await bot.send_message(chat_id=chat_id, text=overflow, reply_markup=reply_markup, parse_mode="HTML")
+                        except Exception:
+                            pass
+                    return msg
+                except Exception as e:
+                    if isinstance(photo, str):
+                        cls._file_id_cache.pop(image_key, None)
+                    logger.warning(f"send_photo fallback to text ({image_key}): {e}")
 
         return await bot.send_message(
             chat_id=chat_id,
@@ -266,6 +334,7 @@ class MediaService:
         via send_animation (plays inline like a GIF) with send_video & text fallback.
         Caches Telegram file_id per filename for zero-bandwidth reuse.
         """
+        await cls._ensure_file_ids_hydrated(bot)
         candidates = cls.VIDEOS.get(video_key, [])
         available = [
             (name, None if name in cls._video_file_id_cache else cls._resolve_video_path(name))
@@ -276,31 +345,37 @@ class MediaService:
         if available:
             filename, path = random.choice(available)
             cached_id = cls._video_file_id_cache.get(filename)
-            media = cached_id or FSInputFile(str(path))
+            if not path and cached_id:
+                path = cls._resolve_video_path(filename)
+            media_attempts = ([cached_id] if cached_id else []) + ([FSInputFile(str(path))] if path else [])
             safe_cap, _ = cls._safe_html_caption(caption)
-            for sender in ("send_animation", "send_video"):
-                try:
-                    fn = getattr(bot, sender)
-                    kwargs = {
-                        "chat_id": chat_id,
-                        "caption": safe_cap,
-                        "reply_markup": reply_markup,
-                        "parse_mode": "HTML",
-                    }
-                    if sender == "send_animation":
-                        kwargs["animation"] = media
-                    else:
-                        kwargs["video"] = media
-                    msg = await fn(**kwargs)
-                    if not cached_id:
-                        anim = getattr(msg, "animation", None)
-                        vid = getattr(msg, "video", None)
-                        fid = getattr(anim, "file_id", None) or getattr(vid, "file_id", None)
-                        if isinstance(fid, str) and fid:
-                            cls._video_file_id_cache[filename] = fid
-                    return msg
-                except Exception as e:
-                    logger.debug(f"{sender} fallback ({filename}): {e}")
+            for media in media_attempts:
+                for sender in ("send_animation", "send_video"):
+                    try:
+                        fn = getattr(bot, sender)
+                        kwargs = {
+                            "chat_id": chat_id,
+                            "caption": safe_cap,
+                            "reply_markup": reply_markup,
+                            "parse_mode": "HTML",
+                        }
+                        if sender == "send_animation":
+                            kwargs["animation"] = media
+                        else:
+                            kwargs["video"] = media
+                        msg = await fn(**kwargs)
+                        if not isinstance(media, str):
+                            anim = getattr(msg, "animation", None)
+                            vid = getattr(msg, "video", None)
+                            fid = getattr(anim, "file_id", None) or getattr(vid, "file_id", None)
+                            if isinstance(fid, str) and fid:
+                                cls._video_file_id_cache[filename] = fid
+                                cls._schedule_persist_file_id(bot, "vid", filename, path, fid)
+                        return msg
+                    except Exception as e:
+                        if isinstance(media, str):
+                            cls._video_file_id_cache.pop(filename, None)
+                        logger.debug(f"{sender} fallback ({filename}): {e}")
 
         return await bot.send_message(
             chat_id=chat_id,

@@ -179,6 +179,8 @@ async def on_menu_start_solo(callback: CallbackQuery, bot: Bot):
         )
         return
 
+    await callback.answer("⚡ Launching Solo Arena!", show_alert=False)
+
     t_id = f"solo_{uuid.uuid4().hex[:6]}"
     t_name = f"Solo Arena #{t_id[-4:]}"
 
@@ -198,7 +200,6 @@ async def on_menu_start_solo(callback: CallbackQuery, bot: Bot):
 
     # Launch 120-second countdown (sends the single announcement + Join/Withdraw/Force Start keyboard)
     await SoloTournamentService.start_countdown(t_id, bot, chat_id)
-    await callback.answer("Solo tournament countdown initiated!", show_alert=False)
     try:
         await callback.message.delete()
     except Exception:
@@ -1011,7 +1012,7 @@ async def on_leaderboard_category(callback: CallbackQuery):
         await callback.answer("Invalid category.")
         return
     await callback.answer()
-    await StatsService.refresh_leaderboards()
+    await StatsService.refresh_leaderboards(max_age=60.0)
     lb = await db.load("leaderboard")
 
     if cat == "wins":
@@ -1068,7 +1069,7 @@ async def on_leaderboard_image(callback: CallbackQuery, bot: Bot):
     from bot.services.media_service import MediaService
 
     cat = callback.data.split(":")[1]
-    await StatsService.refresh_leaderboards()
+    await StatsService.refresh_leaderboards(max_age=60.0)
     lb = await db.load("leaderboard")
 
     cat_map = {

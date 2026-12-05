@@ -527,10 +527,16 @@ class StatsService:
         cls._refresh_task = running_loop.create_task(_runner())
 
     @staticmethod
-    async def refresh_leaderboards():
+    async def refresh_leaderboards(max_age: float = 0.0):
         """
-        Refreshes all leaderboard categories and persists them.
+        Refreshes all leaderboard categories and persists them (returns cached leaderboard if fresh within max_age).
         """
+        if max_age > 0:
+            existing_lb = await db.load("leaderboard")
+            last_upd = existing_lb.get("last_updated", 0.0) if isinstance(existing_lb, dict) else 0.0
+            if last_upd and (time.time() - last_upd) < max_age:
+                return existing_lb
+
         stats_dict = await db.load("statistics")
         all_stats = list(stats_dict.values())
 

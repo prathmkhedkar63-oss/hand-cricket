@@ -6,6 +6,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import asyncio
+import logging
 import time
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -63,9 +65,23 @@ app.include_router(matches_router)
 app.include_router(hosts_router)
 app.include_router(settings_router)
 
+_webhook_logger = logging.getLogger("telegram_webhook")
+_bg_webhook_tasks: set = set()
+
+
+def _on_webhook_task_done(task: asyncio.Task) -> None:
+    _bg_webhook_tasks.discard(task)
+    try:
+        exc = task.exception()
+        if exc is not None:
+            _webhook_logger.error(f"Unhandled webhook update error: {exc}", exc_info=exc)
+    except asyncio.CancelledError:
+        pass
+
+
 @app.post(settings.WEBHOOK_PATH, tags=["Telegram"])
 async def telegram_webhook(request: Request):
-    """Receives Telegram webhook updates cleanly on Render without polling 409 conflicts."""
+    """Receives Telegram webhook updates and ACKs fast so heavy sends never stall Telegram's queue."""
     expected_secret = getattr(request.app.state, "webhook_secret", None)
     if expected_secret:
         got_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
@@ -80,7 +96,11 @@ async def telegram_webhook(request: Request):
     from aiogram.types import Update
     payload = await request.json()
     update = Update.model_validate(payload, context={"bot": bot})
-    await dp.feed_update(bot, update)
+    task = asyncio.create_task(dp.feed_update(bot, update))
+    _bg_webhook_tasks.add(task)
+    task.add_done_callback(_on_webhook_task_done)
+    # Wait up to 25ms so lightweight updates/tests settle immediately while heavy uploads/DB calls return 200 OK cleanly
+    await asyncio.wait({task}, timeout=0.025)
     return {"ok": True}
 
 @app.get("/health", tags=["Health"])
