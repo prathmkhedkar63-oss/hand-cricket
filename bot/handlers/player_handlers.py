@@ -850,9 +850,9 @@ async def cmd_rules(message: Message):
 @router.callback_query(F.data.startswith("rules:"))
 async def on_rulebook_page(callback: CallbackQuery):
     page = callback.data.split(":", 1)[1]
+    await callback.answer()
     text = RULEBOOK_PAGES.get(page, RULEBOOK_PAGES["basics"])
     await _show_or_edit(callback, text, reply_markup=get_rulebook_keyboard(page))
-    await callback.answer()
 
 async def _resolve_stats_target_user_id(message: Message) -> int:
     """Resolves /profile or /stats target from replied user, @username/ID arg, or sender."""
@@ -1007,6 +1007,10 @@ async def cmd_leaderboard(message: Message):
 @router.callback_query(F.data.startswith("lb:"))
 async def on_leaderboard_category(callback: CallbackQuery):
     cat = callback.data.split(":")[1]
+    if cat not in {"wins", "runs", "high", "wickets", "sixes", "motm", "winpct", "streak", "elo"}:
+        await callback.answer("Invalid category.")
+        return
+    await callback.answer()
     await StatsService.refresh_leaderboards()
     lb = await db.load("leaderboard")
 
@@ -1047,7 +1051,6 @@ async def on_leaderboard_category(callback: CallbackQuery):
         items = lb.get("elo_rank", [])[:10]
         line_fn = lambda p, i: f"{i}. {format_user_tag(p['user_id'], p['username'])} – {p.get('elo', 1000)} ELO ({StatsService.get_elo_tier(p.get('elo', 1000))[0]})\n"
     else:
-        await callback.answer("Invalid category.")
         return
 
     text = f"<b>{title}</b>\n──────────\n"
@@ -1058,7 +1061,6 @@ async def on_leaderboard_category(callback: CallbackQuery):
             text += line_fn(item, idx)
 
     await _show_or_edit(callback, text, reply_markup=get_leaderboard_keyboard(cat))
-    await callback.answer()
 
 @router.callback_query(F.data.startswith("lb_img:"))
 async def on_leaderboard_image(callback: CallbackQuery, bot: Bot):
@@ -1097,6 +1099,7 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
     is_group = chat.type in ["group", "supergroup"]
 
     if action == "main":
+        await callback.answer()
         if is_group:
             text = (
                 f"🏏 <b>JPL CRICKET BOT</b>\n──────────\n"
@@ -1109,28 +1112,21 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
                 f"Welcome, <b>{username}</b>! Choose an option below:"
             )
             await _show_or_edit(callback, text, reply_markup=get_dm_start_keyboard())
-        await callback.answer()
         return
 
     if action == "profile":
-        await asyncio.gather(
-            callback.answer(),
-            _show_or_edit(callback, await _build_profile_text(user.id), reply_markup=get_profile_keyboard("profile")),
-        )
+        await callback.answer()
+        await _show_or_edit(callback, await _build_profile_text(user.id), reply_markup=get_profile_keyboard("profile"))
         return
 
     if action == "stats":
-        await asyncio.gather(
-            callback.answer(),
-            _show_or_edit(callback, await _build_stats_text(user.id), reply_markup=get_profile_keyboard("stats")),
-        )
+        await callback.answer()
+        await _show_or_edit(callback, await _build_stats_text(user.id), reply_markup=get_profile_keyboard("stats"))
         return
 
     if action == "history":
-        await asyncio.gather(
-            callback.answer(),
-            _show_or_edit(callback, await _build_history_text(user.id), reply_markup=get_profile_keyboard("history")),
-        )
+        await callback.answer()
+        await _show_or_edit(callback, await _build_history_text(user.id), reply_markup=get_profile_keyboard("history"))
         return
 
     if action == "card":
@@ -1158,6 +1154,7 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
         return
 
     if action == "about":
+        await callback.answer()
         text = (
             f"ℹ️ <b>ABOUT JPL CRICKET BOT</b>\n──────────\n"
             f"🏏 <b>Hand Cricket & Tournament Engine</b>\n"
@@ -1167,10 +1164,10 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Main Menu", callback_data="hub:main")]])
         await _show_or_edit(callback, text, reply_markup=kb)
-        await callback.answer()
         return
 
     if action == "help":
+        await callback.answer()
         text = (
             f"📋 <b>JPL CRICKET BOT • COMMANDS</b>\n──────────\n"
             f"• /start – Main Menu\n"
@@ -1183,10 +1180,10 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Main Menu", callback_data="hub:main")]])
         await _show_or_edit(callback, text, reply_markup=kb)
-        await callback.answer()
         return
 
     if action == "tournaments":
+        await callback.answer()
         tournaments = await db.load("tournaments")
         active = [t for t in tournaments.values() if isinstance(t, dict) and t.get("status") in ["registration", "countdown", "active"]]
         if not active:
@@ -1197,7 +1194,6 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
                 text += f"• <b>{t.get('name')}</b> ({t.get('mode', '').upper()} • {t.get('status', '').upper()})\n"
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Main Menu", callback_data="hub:main")]])
         await _show_or_edit(callback, text, reply_markup=kb)
-        await callback.answer()
         return
 
     if action == "challenge_bot":

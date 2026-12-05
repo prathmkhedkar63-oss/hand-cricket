@@ -99,6 +99,57 @@ async def test_rate_limit_anti_spam_and_pruning():
 
 
 @pytest.mark.asyncio
+async def test_real_aiogram_buttons_and_commands_no_gather_typeerror(tmp_path):
+    import time
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from aiogram.types import Update
+    from bot import setup_bot
+    from bot.bot_instance import setup_bot_commands
+    from database.json_manager import JSONDatabaseManager
+
+    bot, dp = setup_bot()
+    sent_methods = []
+
+    async def fake_request(b, method, **kwargs):
+        name = type(method).__name__
+        sent_methods.append(name)
+        if name == "SendPhoto":
+            return MagicMock(message_id=200, photo=[MagicMock(file_id="fid_1")])
+        if name in ("SendMessage", "EditMessageText"):
+            return MagicMock(message_id=201, text="ok")
+        return True
+
+    bot.session.make_request = AsyncMock(side_effect=fake_request)
+    await setup_bot_commands(bot)
+    assert sent_methods.count("SetMyCommands") == 3
+
+    tmp_db = JSONDatabaseManager(data_dir=tmp_path)
+    with patch("database.json_manager.db", tmp_db), \
+         patch("bot.middlewares.auth_middleware.db", tmp_db), \
+         patch("bot.services.stats_service.db", tmp_db), \
+         patch("bot.handlers.player_handlers.db", tmp_db):
+        for idx, cb_data in enumerate(["hub:profile", "hub:stats", "hub:history", "hub:main", "rules:basics", "lb:wins"], 1):
+            sent_methods.clear()
+            upd = Update.model_validate({
+                "update_id": idx,
+                "callback_query": {
+                    "id": f"cb_{idx}",
+                    "from": {"id": 888999, "is_bot": False, "first_name": "Fast", "username": "fast_user"},
+                    "chat_instance": "ci_test",
+                    "data": cb_data,
+                    "message": {
+                        "message_id": 200,
+                        "date": int(time.time()),
+                        "chat": {"id": 888999, "type": "private"},
+                        "text": "menu",
+                    },
+                },
+            })
+            await dp.feed_update(bot, upd)
+            assert "AnswerCallbackQuery" in sent_methods, f"{cb_data} failed to answer callback"
+
+
+@pytest.mark.asyncio
 async def test_administrator_and_revoke_admin():
     from unittest.mock import AsyncMock, MagicMock
     from bot.handlers.admin_handlers import cmd_administrator, cmd_revoke_admin

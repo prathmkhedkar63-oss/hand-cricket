@@ -137,7 +137,7 @@ async def memory_cleanup_worker():
             now = time.time()
             MediaService.prune_caches(force_gc=False)
             db.evict_cold_caches()
-            db.evict_idle_caches(300.0)
+            db.evict_idle_caches(1800.0)
             RateLimitMiddleware.prune_all(now)
             SoloTournamentService.prune_stale(3600.0)
 

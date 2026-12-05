@@ -109,10 +109,12 @@ async def setup_bot_commands(bot: Bot):
 
     try:
         import asyncio
+        async def _reg(cmds, scope):
+            await bot.set_my_commands(cmds, scope=scope)
         await asyncio.gather(
-            bot.set_my_commands(default_commands, scope=BotCommandScopeDefault()),
-            bot.set_my_commands(private_commands, scope=BotCommandScopeAllPrivateChats()),
-            bot.set_my_commands(group_commands, scope=BotCommandScopeAllGroupChats()),
+            _reg(default_commands, BotCommandScopeDefault()),
+            _reg(private_commands, BotCommandScopeAllPrivateChats()),
+            _reg(group_commands, BotCommandScopeAllGroupChats()),
         )
         logger.info("Telegram native command lists successfully registered.")
     except Exception as e:

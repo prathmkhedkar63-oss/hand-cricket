@@ -611,8 +611,11 @@ class GameService:
             cls.prompt_batsman_in_group(match, bot),
         ]
         if source_message is not None:
+            async def _reply_dm() -> None:
+                await source_message.reply(confirm_text, parse_mode="HTML")
+
             concurrent_ops.append(cls.react_positive(source_message))
-            concurrent_ops.append(source_message.reply(confirm_text, parse_mode="HTML"))
+            concurrent_ops.append(_reply_dm())
         await asyncio.gather(*concurrent_ops)
 
         return True, f"🔒 Bowled <b>{number}</b>! Waiting for <b>{bat_clean}</b> to bat."

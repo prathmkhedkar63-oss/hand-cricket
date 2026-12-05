@@ -158,9 +158,9 @@ class JSONDatabaseManager:
                 if "[YOUR-PASSWORD]" in dsn:
                     raise ValueError("DATABASE_URL still contains the placeholder [YOUR-PASSWORD]")
                 connect_kwargs: Dict[str, Any] = {
-                    "min_size": 0,
+                    "min_size": 1,
                     "max_size": 2,
-                    "max_inactive_connection_lifetime": 120.0,
+                    "max_inactive_connection_lifetime": 600.0,
                     "statement_cache_size": 0,  # Compatible with Supabase/PgBouncer transaction poolers
                 }
                 if "localhost" not in safe_host and "127.0.0.1" not in safe_host and "sslmode=" not in dsn:
