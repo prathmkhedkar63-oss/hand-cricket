@@ -578,6 +578,9 @@ async def on_toss_call(callback: CallbackQuery):
     if not toss:
         await callback.answer("This toss has expired.", show_alert=True)
         return
+    if "outcome" in toss:
+        await callback.answer(f"Already landed on {toss['outcome'].upper()}!")
+        return
 
     uid = callback.from_user.id
     if uid != toss["caller_id"] and uid != toss.get("host_id"):

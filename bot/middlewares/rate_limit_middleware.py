@@ -53,13 +53,14 @@ class RateLimitMiddleware(BaseMiddleware):
             uid = user.id
             self._prune_stale(now)
 
-            # Exempt single-digit gameplay moves (0-6) from flood mute (keep 0.12s debounce for fast play)
+            # Exempt single-digit gameplay moves (0-6) from flood mute; never cooldown-throttle inline buttons
+            is_callback = isinstance(event, CallbackQuery)
             is_gameplay_num = (
                 isinstance(event, Message)
                 and event.text is not None
                 and event.text.strip() in {"0", "1", "2", "3", "4", "5", "6"}
             )
-            min_gap = 0.12 if is_gameplay_num else self.limit_seconds
+            min_gap = 0.0 if is_callback else (0.12 if is_gameplay_num else self.limit_seconds)
 
             # 1. Check active flood mute
             if not is_gameplay_num:
@@ -72,9 +73,9 @@ class RateLimitMiddleware(BaseMiddleware):
                         await event.reply("⏳ Anti-spam active: please wait a few seconds.")
                     return
 
-            # 2. Check short cooldown
+            # 2. Check short cooldown (skip cleanly when min_gap <= 0 so clock jitter never false-triggers)
             last_time = self.user_last_action.get(uid, 0.0)
-            if now - last_time < min_gap:
+            if min_gap > 0 and (now - last_time) < min_gap:
                 if isinstance(event, CallbackQuery):
                     await event.answer("⏳ Please slow down!", show_alert=False)
                 return

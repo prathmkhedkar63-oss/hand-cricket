@@ -84,6 +84,19 @@ async def test_rate_limit_anti_spam_and_pruning():
     rl._prune_stale(999999999.0)
     assert len(rl.user_last_action) < 10
 
+    # Verify dispatcher callback_query middleware never throttles rapid button clicks with "Please slow down!"
+    from aiogram.types import CallbackQuery
+    from bot.bot_instance import create_dispatcher
+    dp = create_dispatcher()
+    cb_rl = dp.callback_query.middleware._middlewares[0]
+    fast_handler = AsyncMock(return_value="ok")
+    for _ in range(10):
+        cb = MagicMock(spec=CallbackQuery)
+        cb.answer = AsyncMock()
+        res_cb = await cb_rl(fast_handler, cb, {"event_from_user": MagicMock(id=777888)})
+        assert res_cb == "ok"
+        cb.answer.assert_not_awaited()
+
 
 @pytest.mark.asyncio
 async def test_administrator_and_revoke_admin():
