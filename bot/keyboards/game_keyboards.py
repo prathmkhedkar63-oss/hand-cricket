@@ -23,7 +23,9 @@ def get_group_start_keyboard() -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(text="🏅 Leaderboard", callback_data="lb:wins"),
-            InlineKeyboardButton(text="📖 Rule Book", callback_data="rules:basics"),
+            InlineKeyboardButton(text="📖 Rule Book", callback_data="rules:basics")
+        ],
+        [
             InlineKeyboardButton(text="❌ Close", callback_data="menu:cancel")
         ]
     ])
@@ -74,11 +76,13 @@ def get_profile_keyboard(active_tab: str = "") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text=_lbl("profile", "👤 Profile"), callback_data="hub:profile"),
-            InlineKeyboardButton(text=_lbl("stats", "📈 Stats"), callback_data="hub:stats"),
-            InlineKeyboardButton(text=_lbl("history", "📜 History"), callback_data="hub:history")
+            InlineKeyboardButton(text=_lbl("stats", "📈 Stats"), callback_data="hub:stats")
         ],
         [
-            InlineKeyboardButton(text="🃏 My Card", callback_data="hub:card"),
+            InlineKeyboardButton(text=_lbl("history", "📜 History"), callback_data="hub:history"),
+            InlineKeyboardButton(text="🃏 My Card", callback_data="hub:card")
+        ],
+        [
             InlineKeyboardButton(text="🏅 Leaderboard", callback_data="lb:wins"),
             InlineKeyboardButton(text="⬅️ Main Menu", callback_data="hub:main")
         ]
@@ -92,22 +96,26 @@ def get_leaderboard_keyboard(active_cat: str = "") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text=_lbl("wins", "🏆 Wins"), callback_data="lb:wins"),
-            InlineKeyboardButton(text=_lbl("runs", "🏏 Runs"), callback_data="lb:runs"),
-            InlineKeyboardButton(text=_lbl("high", "🌟 High Score"), callback_data="lb:high")
+            InlineKeyboardButton(text=_lbl("runs", "🏏 Runs"), callback_data="lb:runs")
         ],
         [
-            InlineKeyboardButton(text=_lbl("wickets", "🎯 Wickets"), callback_data="lb:wickets"),
+            InlineKeyboardButton(text=_lbl("high", "🌟 High Score"), callback_data="lb:high"),
+            InlineKeyboardButton(text=_lbl("wickets", "🎯 Wickets"), callback_data="lb:wickets")
+        ],
+        [
             InlineKeyboardButton(text=_lbl("sixes", "💥 Sixes"), callback_data="lb:sixes"),
             InlineKeyboardButton(text=_lbl("motm", "🏅 MOTM"), callback_data="lb:motm")
         ],
         [
             InlineKeyboardButton(text=_lbl("elo", "💎 ELO Rank"), callback_data="lb:elo"),
-            InlineKeyboardButton(text=_lbl("winpct", "🔥 Win %"), callback_data="lb:winpct"),
-            InlineKeyboardButton(text=_lbl("streak", "⚡ Streak"), callback_data="lb:streak"),
+            InlineKeyboardButton(text=_lbl("winpct", "🔥 Win %"), callback_data="lb:winpct")
         ],
         [
-            InlineKeyboardButton(text="🖼️ Visual Podium", callback_data=f"lb_img:{podium_cat}"),
-            InlineKeyboardButton(text="⬅️ Main Menu", callback_data="hub:main"),
+            InlineKeyboardButton(text=_lbl("streak", "⚡ Streak"), callback_data="lb:streak"),
+            InlineKeyboardButton(text="🖼️ Visual Podium", callback_data=f"lb_img:{podium_cat}")
+        ],
+        [
+            InlineKeyboardButton(text="⬅️ Main Menu", callback_data="hub:main")
         ]
     ])
 
@@ -115,7 +123,9 @@ def get_match_end_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="🃏 My Card", callback_data="hub:card"),
-            InlineKeyboardButton(text="🏅 Leaderboard", callback_data="lb:wins"),
+            InlineKeyboardButton(text="🏅 Leaderboard", callback_data="lb:wins")
+        ],
+        [
             InlineKeyboardButton(text="🤖 Play vs Bot", callback_data="hub:challenge_bot")
         ]
     ])

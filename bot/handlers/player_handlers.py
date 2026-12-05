@@ -1168,7 +1168,16 @@ async def on_leaderboard_image(callback: CallbackQuery, bot: Bot):
         "elo": ("TOP ELO RANK", lb.get("elo_rank", []), lambda p: f"{p.get('elo', 1000)} ELO"),
     }
     title, items, val_fn = cat_map.get(cat, cat_map["wins"])
-    podium_bytes = await asyncio.to_thread(ScoreboardImageGenerator.render_leaderboard_podium, title, items, val_fn)
+    top_ids = [int(p.get("user_id") or 0) for p in items[:5] if int(p.get("user_id") or 0) > 0]
+    raw_avatars = await asyncio.gather(
+        *(MediaService.get_user_avatar_bytes(bot, uid) for uid in top_ids),
+        return_exceptions=True,
+    ) if top_ids else []
+    avatars = {
+        uid: (res if not isinstance(res, BaseException) else None)
+        for uid, res in zip(top_ids, raw_avatars)
+    }
+    podium_bytes = await asyncio.to_thread(ScoreboardImageGenerator.render_leaderboard_podium, title, items, val_fn, avatars)
     await MediaService.send_generated_image(
         bot,
         callback.message.chat.id,

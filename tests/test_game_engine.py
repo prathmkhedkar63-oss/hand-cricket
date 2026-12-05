@@ -382,7 +382,8 @@ async def test_dynamic_scoreboard_images_and_db_auto_cleanup():
     from bot.keyboards.game_keyboards import get_dm_start_keyboard, get_match_end_keyboard
     assert len(RULEBOOK_PAGES) == 5
     assert len(get_dm_start_keyboard().inline_keyboard) == 4
-    assert len(get_match_end_keyboard().inline_keyboard[0]) == 3
+    match_end_kb = get_match_end_keyboard().inline_keyboard
+    assert len(match_end_kb) == 2 and sum(len(r) for r in match_end_kb) == 3
 
     cb = MagicMock()
     cb.data = "rules:timers"
@@ -1361,3 +1362,64 @@ async def test_layout_base_caches_active_match_split_recent_history_and_dm_cache
     finally:
         MediaService.invalidate_dm_verified(open_bot, 555666)
         MediaService.invalidate_dm_verified(blocked_bot, 555666)
+
+
+def test_inter_fonts_smooth_avatars_medallion_podium_and_2col_keyboards():
+    import io
+    from pathlib import Path
+    from PIL import Image
+    from bot.keyboards.game_keyboards import (
+        get_group_start_keyboard,
+        get_profile_keyboard,
+        get_leaderboard_keyboard,
+        get_match_end_keyboard,
+    )
+    from game_engine.scoreboard_image import (
+        ScoreboardImageGenerator,
+        _FONTS_DIR,
+        _load_base_font,
+        _avatar_circle_mask,
+        _center_medallion_patch,
+        clear_render_caches,
+    )
+
+    assert (_FONTS_DIR / "regular.ttf").exists()
+    assert (_FONTS_DIR / "bold.ttf").exists()
+    _load_base_font.cache_clear()
+    assert _load_base_font(False).getname()[0] == "Inter"
+    assert _load_base_font(True).getname()[0] == "Inter"
+
+    av = Image.new("RGB", (80, 80), (20, 110, 220))
+    buf = io.BytesIO()
+    av.save(buf, format="JPEG")
+    av_bytes = buf.getvalue()
+    buf.close()
+    av.close()
+
+    clear_render_caches()
+    m = GameEngine.create_match("m_ui_2", 10, "RoyalCaptain", 20, "CyberBowler", team1_name="Royal Strikers", team2_name="Cyber Titans")
+    GameEngine.record_bowler_choice(m, 20, 2)
+    GameEngine.record_batsman_choice(m, 10, 6)
+    vs_bytes = ScoreboardImageGenerator.render_versus_card(m, {10: av_bytes, 20: av_bytes})
+    assert vs_bytes.startswith(b"\xff\xd8\xff")
+    assert _avatar_circle_mask.cache_info().currsize >= 1
+    assert _center_medallion_patch.cache_info().currsize >= 1
+
+    pod_bytes = ScoreboardImageGenerator.render_leaderboard_podium(
+        "TOP WINS",
+        [{"user_id": 10, "username": "RoyalCaptain", "wins": 12}, {"user_id": 20, "username": "CyberBowler", "wins": 9}],
+        lambda p: f"{p['wins']} Wins",
+        avatars={10: av_bytes},
+    )
+    assert pod_bytes.startswith(b"\xff\xd8\xff")
+    clear_render_caches()
+    assert _avatar_circle_mask.cache_info().currsize == 0
+    assert _center_medallion_patch.cache_info().currsize == 0
+
+    for kb in (
+        get_group_start_keyboard(),
+        get_profile_keyboard("stats"),
+        get_leaderboard_keyboard("wins"),
+        get_match_end_keyboard(),
+    ):
+        assert max(len(row) for row in kb.inline_keyboard) <= 2

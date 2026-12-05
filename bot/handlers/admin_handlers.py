@@ -256,8 +256,8 @@ def _get_process_ram_mb() -> Optional[float]:
     return None if ram_mb is None else round(ram_mb, 1)
 
 
-_HEALTH_TICK_INTERVAL_SECONDS: float = 2.0
-_HEALTH_MAX_TICKS: int = 150
+_HEALTH_TICK_INTERVAL_SECONDS: float = 1.0
+_HEALTH_MAX_TICKS: Optional[int] = None
 _active_health_monitors: dict[int, dict] = {}
 
 
@@ -280,6 +280,7 @@ def _format_live_health_text(snap: dict, tick: int, active: bool = True, stop_re
     cpu_norm = float(snap.get("cpu_norm_pct") or 0.0)
     pulse = "🟢" if (tick % 2 == 1) else "🔵"
     status_line = f"{pulse} LIVE (Tick #{tick})" if active else f"⏸️ STOPPED ({stop_reason or 'Done'})"
+    interval_lbl = f"{_HEALTH_TICK_INTERVAL_SECONDS:g}s"
     return (
         f"🖥️ <b>BOT LIVE HEALTH</b> • {status_line}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -287,7 +288,7 @@ def _format_live_health_text(snap: dict, tick: int, active: bool = True, stop_re
         f"⚙️ <b>CPU:</b> <code>{cpu_pct:.1f}%</code> (Total: <code>{cpu_norm:.1f}%</code>)\n"
         f"🏏 <b>Active:</b> {snap.get('active_matches', 0)} matches • {snap.get('pending_balls', 0)} balls buf\n"
         f"🗂️ <b>Cache:</b> {snap.get('db_cached_tables', 0)} DB tables • {snap.get('avatar_cache', 0)} avatars\n"
-        f"<i>Updates every {int(_HEALTH_TICK_INTERVAL_SECONDS)}s • Send any other /command to stop</i>"
+        f"<i>Updates every {interval_lbl} • Send any other /command to stop</i>"
     )
 
 
@@ -805,7 +806,11 @@ async def _run_health_monitor_loop(user_id: int, chat_id: int, message_id: int, 
         TelegramBadRequest = TelegramForbiddenError = TelegramRetryAfter = ()
 
     try:
-        for tick in range(2, _HEALTH_MAX_TICKS + 2):
+        tick = 1
+        while True:
+            tick += 1
+            if _HEALTH_MAX_TICKS is not None and tick > _HEALTH_MAX_TICKS + 1:
+                break
             await asyncio.sleep(_HEALTH_TICK_INTERVAL_SECONDS)
             entry = _active_health_monitors.get(user_id)
             if not entry or entry.get("message_id") != message_id:
@@ -841,7 +846,7 @@ async def _run_health_monitor_loop(user_id: int, chat_id: int, message_id: int, 
     else:
         entry = _active_health_monitors.get(user_id)
         if entry and entry.get("message_id") == message_id:
-            await stop_health_monitor(user_id, reason="Auto-paused after 5m")
+            await stop_health_monitor(user_id, reason="Limit reached")
 
 
 @router.message(Command("health"))

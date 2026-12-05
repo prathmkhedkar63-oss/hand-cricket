@@ -358,6 +358,8 @@ def clear_render_caches() -> None:
     _wickets_icon_patch.cache_clear()
     _over_layout_base.cache_clear()
     _player_layout_base.cache_clear()
+    _avatar_circle_mask.cache_clear()
+    _center_medallion_patch.cache_clear()
 
 
 def _apply_frosted_glass_backdrop(
@@ -836,8 +838,8 @@ def _draw_worm_chart(
         hd.rounded_rectangle([0, 0, w * 2 - 2, h * 2 - 2], radius=round(28 * ui_s), outline=(140, 185, 245, 165), width=3)
         hd.rounded_rectangle([4, 4, w * 2 - 6, h * 2 - 6], radius=round(24 * ui_s), outline=(255, 255, 255, 85), width=2)
         f_sm = _load_font(max(18, round(12 * ui_s * 2)), bold=True)
-        l1 = _clean_name(label1, 12)
-        l2 = _clean_name(label2, 12)
+        l1 = _fit_label(label1, 18)
+        l2 = _fit_label(label2, 18)
         _draw_text(hd, (round(18 * ui_s * 2), round(7 * ui_s * 2)), f"WORM PROGRESSION  •  {l1} (Gold) vs {l2} (Cyan)", font=f_sm, fill=(220, 232, 250))
 
         p1, w1 = _innings_over_points(inn1)
@@ -845,7 +847,7 @@ def _draw_worm_chart(
         max_overs = max(len(p1) - 1, len(p2) - 1, 1)
         max_runs = max(max(p1 or [0]), max(p2 or [0]), 10)
 
-        gx1, gy1, gx2, gy2 = round(24 * ui_s * 2), round(28 * ui_s * 2), w * 2 - round(22 * ui_s * 2), h * 2 - round(12 * ui_s * 2)
+        gx1, gy1, gx2, gy2 = round(24 * ui_s * 2), round(28 * ui_s * 2), w * 2 - round(78 * ui_s * 2), h * 2 - round(12 * ui_s * 2)
         gw = max(1, gx2 - gx1)
         gh = max(1, gy2 - gy1)
         for frac in (0.33, 0.66):
@@ -854,7 +856,8 @@ def _draw_worm_chart(
         hd.line([(gx1, gy2), (gx2, gy2)], fill=(255, 255, 255, 115), width=2)
         hd.line([(gx1, gy1), (gx1, gy2)], fill=(255, 255, 255, 95), width=2)
 
-        for pts, wk_overs, col in ((p1, w1, (250, 204, 21)), (p2, w2, (34, 211, 238))):
+        end_labels: List[Tuple[int, int, str, Tuple[int, int, int]]] = []
+        for pts, wk_overs, inn_obj, col in ((p1, w1, inn1, (250, 204, 21)), (p2, w2, inn2, (34, 211, 238))):
             if len(pts) < 2:
                 continue
             coords = [
@@ -873,6 +876,17 @@ def _draw_worm_chart(
                 if wo < len(coords):
                     wx, wy = coords[wo]
                     hd.ellipse([wx - r_wk, wy - r_wk, wx + r_wk, wy + r_wk], fill=(239, 68, 68, 255), outline=(255, 255, 255, 255), width=3)
+            if inn_obj is not None:
+                end_labels.append((coords[-1][0] + round(10 * ui_s * 2), coords[-1][1], f"{inn_obj.runs}/{inn_obj.wickets}", col))
+
+        if len(end_labels) == 2 and abs(end_labels[0][0] - end_labels[1][0]) < round(52 * ui_s * 2):
+            min_sep = round(14 * ui_s * 2)
+            if abs(end_labels[0][1] - end_labels[1][1]) < min_sep:
+                end_labels[0] = (end_labels[0][0], max(gy1 + 4, end_labels[0][1] - min_sep // 2), end_labels[0][2], end_labels[0][3])
+                end_labels[1] = (end_labels[1][0], min(gy2 - 4, end_labels[1][1] + min_sep // 2), end_labels[1][2], end_labels[1][3])
+        f_end = _load_font(max(18, round(11 * ui_s * 2)), bold=True)
+        for lx, ly, ltxt, lcol in end_labels:
+            _draw_text(hd, (lx, ly), ltxt, font=f_end, fill=lcol, anchor="lm")
 
         down = hi.resize((w, h), Image.Resampling.LANCZOS)
         try:
@@ -1362,8 +1376,8 @@ class ScoreboardImageGenerator:
                     _draw_text(draw, (x1 + 16, y1 + 70), "N/A", font=f_sub, fill=(155, 170, 195))
             y_cursor += 180
         else:
-            t1_tag = f"{_fit_label(match.team1_name.upper(), 11)} | 1ST" if match.team1_name else "1ST INNINGS"
-            t2_tag = f"{_fit_label(match.team2_name.upper(), 11)} | 2ND" if match.team2_name else "2ND INNINGS"
+            t1_tag = f"{_fit_label(match.team1_name.upper(), 16)} | 1ST" if match.team1_name else "1ST INNINGS"
+            t2_tag = f"{_fit_label(match.team2_name.upper(), 16)} | 2ND" if match.team2_name else "2ND INNINGS"
             boxes = [
                 (24, y_cursor, 388, y_cursor + 164, t1_tag, match.first_innings, (248, 113, 113)),
                 (412, y_cursor, W - 24, y_cursor + 164, t2_tag, match.second_innings, (251, 191, 36)),
@@ -1621,8 +1635,10 @@ class ScoreboardImageGenerator:
         title: str,
         entries: List[dict],
         value_fn: Callable[[dict], str],
+        avatars: Optional[Dict[int, Optional[bytes]]] = None,
     ) -> bytes:
         """Generates a 720p Royal Gold 3D Liquid Glass Top-5 Leaderboard Podium JPEG."""
+        avatars = avatars or {}
         top = entries[:5]
         W = 800
         H = max(320, 122 + len(top) * 56)
@@ -1644,8 +1660,10 @@ class ScoreboardImageGenerator:
             draw.ellipse([39, ry + 10, 67, ry + 38], fill=(2, 6, 16, 130))
             draw.ellipse([38, ry + 8, 66, ry + 36], fill=col if idx < 3 else (46, 62, 100), outline=(255, 255, 255, 170), width=1)
             _draw_text(draw, (52, ry + 22), f"#{idx + 1}", font=f_rank, fill=(15, 20, 35) if idx < 3 else (225, 235, 248), anchor="mm", shadow=idx >= 3)
-            uname = _clean_name(item.get("username", f"Player {item.get('user_id', '')}"), 24)
-            _draw_text(draw, (82, ry + 12), uname, font=f_row, fill=(255, 255, 255))
+            uid = int(item.get("user_id") or 0)
+            uname = _clean_name(item.get("username", f"Player {uid}"), 22)
+            _draw_avatar_circle(img, draw, 94, ry + 22, 15, uname, avatars.get(uid), ring_color=col if idx < 3 else (75, 105, 155))
+            _draw_text(draw, (122, ry + 12), uname, font=f_row, fill=(255, 255, 255))
             _draw_text(draw, (W - 44, ry + 12), value_fn(item), font=f_val, fill=(134, 239, 172), anchor="ra")
 
         return _to_jpeg_bytes(img)

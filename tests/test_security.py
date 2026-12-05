@@ -545,9 +545,10 @@ async def test_owner_live_health_monitor_and_auto_stop_on_command(tmp_path, monk
     iso_db = JSONDatabaseManager(data_dir=tmp_path / "owner_health")
     owner_id = 91929394
     other_id = 51525354
+    assert admin_handlers._HEALTH_TICK_INTERVAL_SECONDS == 1.0
+    assert admin_handlers._HEALTH_MAX_TICKS is None
     monkeypatch.setattr(settings, "SUPER_ADMIN_ID", owner_id)
     monkeypatch.setattr(admin_handlers, "_HEALTH_TICK_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr(admin_handlers, "_HEALTH_MAX_TICKS", 50)
 
     bot = MagicMock()
     bot.edit_message_text = AsyncMock()
