@@ -13,7 +13,7 @@ from bot.services.stats_service import StatsService, resolve_player_name, format
 from bot.services.tournament_service import TournamentService
 from bot.services.solo_tournament_service import SoloTournamentService
 from bot.services.game_service import GameService
-from bot.services.media_service import MediaService
+from bot.services.media_service import MediaService, reply_command
 from bot.middlewares.auth_middleware import is_admin_user
 from game_engine.models import MatchStatus
 from game_engine.scoreboard import ScoreboardFormatter
@@ -110,12 +110,25 @@ async def has_active_group_session(chat_id: int) -> bool:
             return True
     return False
 
+_group_admin_cache: dict = {}
+_GROUP_ADMIN_CACHE_TTL: float = 60.0
+
 async def is_group_admin_or_super(bot: Bot, chat_id: int, user_id: int, username: str = "") -> bool:
     if await is_admin_user(user_id, username):
         return True
+    now = time.monotonic()
+    key = (id(bot), chat_id, user_id)
+    cached = _group_admin_cache.get(key)
+    if cached is not None and (now - cached[0]) < _GROUP_ADMIN_CACHE_TTL:
+        return cached[1]
     try:
         member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
-        return member.status in ["administrator", "creator"]
+        is_adm = member.status in ["administrator", "creator"]
+        if len(_group_admin_cache) >= 128:
+            oldest = min(_group_admin_cache, key=lambda k: _group_admin_cache[k][0])
+            _group_admin_cache.pop(oldest, None)
+        _group_admin_cache[key] = (now, is_adm)
+        return is_adm
     except Exception:
         return False
 
@@ -130,9 +143,11 @@ async def cmd_start(message: Message, bot: Bot):
     await StatsService.get_or_create_user(user.id, user.username, user.full_name or user.first_name or "")
 
     # In a group chat: Prevent double-start if a tournament/match is already active!
+    reply_mid = getattr(message, "message_id", None)
     if message.chat.type in ["group", "supergroup"]:
         if await has_active_group_session(message.chat.id):
-            await message.answer(
+            await reply_command(
+                message,
                 "⚠️ <b>A tournament or match is already ongoing in this group!</b>\n"
                 "Finish it first or a group admin can cancel it with /cancel.",
                 parse_mode="HTML"
@@ -148,7 +163,9 @@ async def cmd_start(message: Message, bot: Bot):
             f"🏟️ <b>Host Tournament:</b> Team A vs Team B\n"
             f"🤖 <b>Challenge Bot:</b> Instant 1v1 vs Smart AI"
         )
-        await MediaService.send_with_image(bot, message.chat.id, "welcome", text, reply_markup=keyboard)
+        await MediaService.send_with_image(
+            bot, message.chat.id, "welcome", text, reply_markup=keyboard, reply_to_message_id=reply_mid
+        )
         return
 
     # In private chat: Clean full-fledged Main Hub
@@ -160,7 +177,9 @@ async def cmd_start(message: Message, bot: Bot):
         f"🏏 <b>Batsman:</b> Type your shot in Group (or DM vs Bot)\n\n"
         f"<i>Use the buttons below to play, read rules, or check stats:</i>"
     )
-    await MediaService.send_with_image(bot, message.chat.id, "welcome", text, reply_markup=get_dm_start_keyboard())
+    await MediaService.send_with_image(
+        bot, message.chat.id, "welcome", text, reply_markup=get_dm_start_keyboard(), reply_to_message_id=reply_mid
+    )
 
 # Group Start Menu Callbacks
 @router.callback_query(F.data == "menu:start_solo")
@@ -173,9 +192,7 @@ async def on_menu_start_solo(callback: CallbackQuery, bot: Bot):
     user = callback.from_user
     username = resolve_player_name(user)
 
-    try:
-        await bot.send_chat_action(chat_id=user.id, action="typing")
-    except Exception:
+    if not await MediaService.ensure_dm_open(bot, user.id):
         bot_uname = GameService._get_bot_username(bot).lstrip("@")
         await callback.answer(
             f"❌ Please /start @{bot_uname} in DM first so I can send secret bowling turns!",
@@ -266,21 +283,20 @@ async def cmd_start_solo_direct(message: Message, bot: Bot):
     if not message.from_user:
         return
     if message.chat.type == "private":
-        await message.answer("⚠️ Tournaments can only be started in a group chat! Add me to a group and try again.")
+        await reply_command(message, "⚠️ Tournaments can only be started in a group chat! Add me to a group and try again.")
         return
     chat_id = message.chat.id
     if message.chat.type in ["group", "supergroup"] and await has_active_group_session(chat_id):
-        await message.answer("⚠️ A tournament or match is already active in this group! Use /cancel first.")
+        await reply_command(message, "⚠️ A tournament or match is already active in this group! Use /cancel first.")
         return
 
     user = message.from_user
     username = resolve_player_name(user)
 
-    try:
-        await bot.send_chat_action(chat_id=user.id, action="typing")
-    except Exception:
+    if not await MediaService.ensure_dm_open(bot, user.id):
         bot_uname = GameService._get_bot_username(bot).lstrip("@")
-        await message.answer(
+        await reply_command(
+            message,
             f"❌ Please start me in DM first (https://t.me/{bot_uname}) so I can send your secret bowling turns!",
             parse_mode="HTML"
         )
@@ -307,12 +323,12 @@ async def cmd_start_tournament_direct(message: Message, bot: Bot):
     if not message.from_user:
         return
     if message.chat.type == "private":
-        await message.answer("⚠️ Tournaments can only be started in a group chat! Add me to a group and try again.")
+        await reply_command(message, "⚠️ Tournaments can only be started in a group chat! Add me to a group and try again.")
         return
     from bot.services.media_service import MediaService
     chat_id = message.chat.id
     if message.chat.type in ["group", "supergroup"] and await has_active_group_session(chat_id):
-        await message.answer("⚠️ A tournament or match is already active in this group! Use /cancel first.")
+        await reply_command(message, "⚠️ A tournament or match is already active in this group! Use /cancel first.")
         return
 
     user = message.from_user
@@ -356,8 +372,22 @@ async def cmd_cancel_group_tournament(message: Message, bot: Bot):
     if not GameService.active_matches:
         await GameService.recover_active_matches()
 
-    if message.chat.type == "private":
+    async def _persist_cancelled_matches(cancelled_list):
+        if not cancelled_list:
+            return
+        await GameService.flush_pending_balls()
+        active_db = await db.load("active_matches")
+        active_dirty = False
         matches_db = await db.load("matches")
+        for m in cancelled_list:
+            if isinstance(active_db, dict) and active_db.pop(m.match_id, None) is not None:
+                active_dirty = True
+            matches_db[m.match_id] = m.model_dump()
+        if active_dirty:
+            await db.save("active_matches", active_db)
+        await db.save("matches", matches_db)
+
+    if message.chat.type == "private":
         cancelled = []
         for mid in [k for k, m in GameService.active_matches.items() if m.group_chat_id == chat_id]:
             m = GameService.active_matches.get(mid)
@@ -367,23 +397,21 @@ async def cmd_cancel_group_tournament(message: Message, bot: Bot):
                 GameService.cleanup_match_cache(mid)
                 m.status = MatchStatus.ABANDONED
                 m.result_text = f"Cancelled by @{user.username or user.id}"
-                matches_db[mid] = m.model_dump()
                 cancelled.append(m)
         if not cancelled:
-            await message.answer("ℹ️ You have no active match in DM.")
+            await reply_command(message, "ℹ️ You have no active match in DM.")
             return
-        await GameService.flush_pending_balls()
-        await db.save("matches", matches_db)
+        await _persist_cancelled_matches(cancelled)
         for m in cancelled:
-            await message.answer(ScoreboardFormatter.format_live_scoreboard(m), parse_mode="HTML")
-        await message.answer("🛑 Your DM match has been cancelled.")
+            await reply_command(message, ScoreboardFormatter.format_live_scoreboard(m), parse_mode="HTML")
+        await reply_command(message, "🛑 Your DM match has been cancelled.")
         return
 
     if message.chat.type not in ["group", "supergroup"]:
-        await message.answer("This command is for cancelling ongoing tournaments/matches in a group or DM.")
+        await reply_command(message, "This command is for cancelling ongoing tournaments/matches in a group or DM.")
         return
     if not await is_group_admin_or_super(bot, message.chat.id, user.id, user.username or ""):
-        await message.answer("🚫 Only Group Admins or Bot Admins can cancel ongoing tournaments or matches!")
+        await reply_command(message, "🚫 Only Group Admins or Bot Admins can cancel ongoing tournaments or matches!")
         return
 
     chat_id = message.chat.id
@@ -407,7 +435,6 @@ async def cmd_cancel_group_tournament(message: Message, bot: Bot):
         await db.save("tournaments", tournaments)
 
     # 2. Cancel ongoing matches in this group & display their scorecards
-    matches_db = await db.load("matches")
     active_ids = [
         mid for mid, m in GameService.active_matches.items()
         if m.group_chat_id == chat_id
@@ -420,22 +447,20 @@ async def cmd_cancel_group_tournament(message: Message, bot: Bot):
             GameService.cleanup_match_cache(mid)
             match.status = MatchStatus.ABANDONED
             match.result_text = f"Cancelled by @{user.username or user.id}"
-            matches_db[mid] = match.model_dump()
             cancelled_matches.append(match)
 
-    if cancelled_matches:
-        await GameService.flush_pending_balls()
-        await db.save("matches", matches_db)
+    await _persist_cancelled_matches(cancelled_matches)
 
     if cancelled_tournaments == 0 and not cancelled_matches:
-        await message.answer("ℹ️ No ongoing tournaments or matches found in this group.")
+        await reply_command(message, "ℹ️ No ongoing tournaments or matches found in this group.")
         return
 
     for m in cancelled_matches:
         sb = ScoreboardFormatter.format_live_scoreboard(m)
-        await message.answer(sb, parse_mode="HTML")
+        await reply_command(message, sb, parse_mode="HTML")
 
-    await message.answer(
+    await reply_command(
+        message,
         f"🛑 <b>CANCELLED BY ADMIN</b>\n\n"
         f"• Cancelled Tournaments: <b>{cancelled_tournaments}</b>\n"
         f"• Cancelled Matches: <b>{len(cancelled_matches)}</b>\n"
@@ -491,7 +516,7 @@ async def cmd_help(message: Message):
         f"• /stop_bot - Pause bot\n\n"
         f"💡 <i>Any group can be an arena! Use /setgroup inside any group to play tournaments there.</i>"
     )
-    await message.answer(text, parse_mode="HTML")
+    await reply_command(message, text, parse_mode="HTML")
 
 @router.message(Command("toss"))
 async def cmd_toss(message: Message):
@@ -772,24 +797,23 @@ async def cmd_challenge_bot(message: Message, bot: Bot):
 
     is_group = message.chat.type in ["group", "supergroup"]
     if is_group:
-        try:
-            await bot.send_chat_action(chat_id=user.id, action="typing")
-        except Exception:
+        if not await MediaService.ensure_dm_open(bot, user.id):
             bot_uname = GameService._get_bot_username(bot).lstrip("@")
-            await message.answer(
+            await reply_command(
+                message,
                 f"❌ Please start me in DM first (https://t.me/{bot_uname}) so I can send your secret bowling turns!",
                 parse_mode="HTML"
             )
             return
 
     if is_group and await has_active_group_session(chat_id):
-        await message.answer("⚠️ A tournament or match is already active in this group! Use /cancel first.")
+        await reply_command(message, "⚠️ A tournament or match is already active in this group! Use /cancel first.")
         return
 
     if not is_group:
         for m in GameService.active_matches.values():
             if m.group_chat_id == chat_id and m.status == MatchStatus.IN_PROGRESS:
-                await message.answer("⚠️ You already have an active match in this chat!")
+                await reply_command(message, "⚠️ You already have an active match in this chat!")
                 return
 
     # Optional overs argument (default 2 overs = 12 balls)
@@ -821,7 +845,7 @@ async def cmd_challenge_bot(message: Message, bot: Bot):
         wickets=1,
         mode="host",
         min_number=0,
-        max_number=6
+        max_number=6,
     )
 
 @router.message(Command("score"))
@@ -840,7 +864,7 @@ async def cmd_live_score(message: Message, bot: Bot):
             break
 
     if not target_match:
-        await message.answer("ℹ️ No live match is currently active in this chat.")
+        await reply_command(message, "ℹ️ No live match is currently active in this chat.")
         return
 
     sb = ScoreboardFormatter.format_live_scoreboard(target_match)
@@ -857,12 +881,15 @@ async def cmd_live_score(message: Message, bot: Bot):
                 {inn_obj.batsman_id: bat_av},
             )
             live_cap = ScoreboardFormatter.format_over_caption(target_match, inn_obj)
-            await MediaService.send_generated_image(bot, chat_id, img_bytes, "live_scorecard.jpg", live_cap)
+            await MediaService.send_generated_image(
+                bot, chat_id, img_bytes, "live_scorecard.jpg", live_cap,
+                reply_to_message_id=getattr(message, "message_id", None),
+            )
             return
         except Exception as e:
             import logging
             logging.getLogger("player_handlers").warning(f"/score image error, falling back to text: {e}")
-    await message.answer(sb, parse_mode="HTML")
+    await reply_command(message, sb, parse_mode="HTML")
 
 @router.message(Command("about"))
 async def cmd_about(message: Message):
@@ -874,11 +901,12 @@ async def cmd_about(message: Message):
         f"🎬 Live MP4 Ball Clips & Generated Scorecards\n\n"
         f"👨‍💻 <b>Made by @prathamesh63</b>"
     )
-    await message.answer(text, parse_mode="HTML")
+    await reply_command(message, text, parse_mode="HTML")
 
 @router.message(Command("rules"))
 async def cmd_rules(message: Message):
-    await message.answer(
+    await reply_command(
+        message,
         RULEBOOK_PAGES["basics"],
         reply_markup=get_rulebook_keyboard("basics"),
         parse_mode="HTML"
@@ -968,21 +996,32 @@ async def _build_stats_text(user_id: int) -> str:
     )
 
 async def _build_history_text(user_id: int) -> str:
-    matches_db = await db.load("matches")
     uid_str = str(user_id)
-    user_matches = [
-        m for m in matches_db.values()
-        if isinstance(m, dict) and (
-            m.get("player1_id") == user_id
-            or m.get("player2_id") == user_id
-            or uid_str in (m.get("solo_player_stats") or {})
-        )
-    ]
+    stats = await db.load("statistics")
+    user_stat = stats.get(uid_str) if isinstance(stats, dict) else None
+    recent = user_stat.get("recent_matches") if isinstance(user_stat, dict) else None
+    if isinstance(recent, list) and recent:
+        user_matches = recent[:5]
+    else:
+        matches_db = await db.load("matches")
+        active_db = await db.load("active_matches")
+        user_matches = []
+        for table_db in (active_db, matches_db):
+            if isinstance(table_db, dict):
+                user_matches.extend(
+                    m for m in table_db.values()
+                    if isinstance(m, dict) and (
+                        m.get("player1_id") == user_id
+                        or m.get("player2_id") == user_id
+                        or uid_str in (m.get("solo_player_stats") or {})
+                    )
+                )
+        user_matches.sort(key=lambda x: x.get("created_at", 0), reverse=True)
+        user_matches = user_matches[:5]
     if not user_matches:
         return "📜 <b>RECENT MATCH HISTORY</b>\n──────────\nNo matches played yet."
-    user_matches.sort(key=lambda x: x.get("created_at", 0), reverse=True)
     text = "📜 <b>RECENT MATCH HISTORY</b>\n──────────\n"
-    for m in user_matches[:5]:
+    for m in user_matches:
         p1 = html.escape(str(m.get("player1_username") or "P1").lstrip("@"))
         p2 = html.escape(str(m.get("player2_username") or "P2").lstrip("@"))
         result = html.escape(str(m.get("result_text") or m.get("status") or ""))
@@ -993,13 +1032,13 @@ async def _build_history_text(user_id: int) -> str:
 async def cmd_profile(message: Message):
     target_id = await _resolve_stats_target_user_id(message)
     text = await _build_profile_text(target_id)
-    await message.answer(text, reply_markup=get_profile_keyboard("profile"), parse_mode="HTML")
+    await reply_command(message, text, reply_markup=get_profile_keyboard("profile"), parse_mode="HTML")
 
 @router.message(Command("stats"))
 async def cmd_stats(message: Message):
     target_id = await _resolve_stats_target_user_id(message)
     text = await _build_stats_text(target_id)
-    await message.answer(text, reply_markup=get_profile_keyboard("stats"), parse_mode="HTML")
+    await reply_command(message, text, reply_markup=get_profile_keyboard("stats"), parse_mode="HTML")
 
 @router.message(Command("card"))
 async def cmd_card(message: Message, bot: Bot):
@@ -1010,7 +1049,7 @@ async def cmd_card(message: Message, bot: Bot):
     target_id = await _resolve_stats_target_user_id(message)
     user = await db.get("users", str(target_id))
     if not user:
-        await message.answer("ℹ️ Player is not registered yet (ask them to type /start).")
+        await reply_command(message, "ℹ️ Player is not registered yet (ask them to type /start).")
         return
     stats = StatsService._ensure_stats_fields(dict(await db.get("statistics", str(target_id), {})))
     display_name = (user.get("username") or user.get("display_name") or f"Player {target_id}").lstrip("@")
@@ -1023,12 +1062,16 @@ async def cmd_card(message: Message, bot: Bot):
         av,
     )
     caption = f"🃏 <b>CAREER CARD • {format_user_tag(target_id, display_name)}</b>"
-    await MediaService.send_generated_image(bot, message.chat.id, card_bytes, f"card_{target_id}.jpg", caption, reply_markup=get_profile_keyboard())
+    await MediaService.send_generated_image(
+        bot, message.chat.id, card_bytes, f"card_{target_id}.jpg", caption,
+        reply_markup=get_profile_keyboard(),
+        reply_to_message_id=getattr(message, "message_id", None),
+    )
 
 @router.message(Command("history"))
 async def cmd_history(message: Message):
     text = await _build_history_text(message.from_user.id)
-    await message.answer(text, reply_markup=get_profile_keyboard("history"), parse_mode="HTML")
+    await reply_command(message, text, reply_markup=get_profile_keyboard("history"), parse_mode="HTML")
 
 @router.message(Command("leaderboard"))
 async def cmd_leaderboard(message: Message):
@@ -1044,7 +1087,7 @@ async def cmd_leaderboard(message: Message):
             tag = format_user_tag(p["user_id"], p["username"])
             text += f"{idx}. {tag} – {p['matches_won']} Wins ({p['total_runs']} Runs)\n"
 
-    await message.answer(text, reply_markup=get_leaderboard_keyboard("wins"), parse_mode="HTML")
+    await reply_command(message, text, reply_markup=get_leaderboard_keyboard("wins"), parse_mode="HTML")
 
 @router.callback_query(F.data.startswith("lb:"))
 async def on_leaderboard_category(callback: CallbackQuery):
@@ -1246,9 +1289,7 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
 
     if action == "challenge_bot":
         if is_group:
-            try:
-                await bot.send_chat_action(chat_id=user.id, action="typing")
-            except Exception:
+            if not await MediaService.ensure_dm_open(bot, user.id):
                 bot_uname = GameService._get_bot_username(bot).lstrip("@")
                 await callback.answer(
                     f"❌ Open https://t.me/{bot_uname} and press /start first so I can DM your bowling turns!",
@@ -1291,7 +1332,7 @@ async def cmd_tournaments(message: Message):
     all_active = [t for t in tournaments.values() if t.get("status") in ["registration", "countdown", "active"]]
 
     if not all_active:
-        await message.answer("No active tournaments currently available. Create one with /createtournament!")
+        await reply_command(message, "No active tournaments currently available. Create one with /createtournament!")
         return
 
     # In a group: prioritize tournaments specifically linked to this group, or unlinked ones
@@ -1315,7 +1356,7 @@ async def cmd_tournaments(message: Message):
             f"👥 Registered: <b>{len(parts)} players</b>"
         )
         keyboard = get_tournament_register_keyboard(t["tournament_id"])
-        await message.answer(text, reply_markup=keyboard, parse_mode="HTML")
+        await reply_command(message, text, reply_markup=keyboard, parse_mode="HTML")
 
 @router.message(Command("mytournaments"))
 async def cmd_my_tournaments(message: Message):
@@ -1326,7 +1367,7 @@ async def cmd_my_tournaments(message: Message):
     my_tids = [p["tournament_id"] for p in participants if p["user_id"] == user_id]
 
     if not my_tids:
-        await message.answer("You have not joined any tournaments yet. Use /tournaments to explore!")
+        await reply_command(message, "You have not joined any tournaments yet. Use /tournaments to explore!")
         return
 
     tournaments = await db.load("tournaments")
@@ -1339,7 +1380,7 @@ async def cmd_my_tournaments(message: Message):
                 f"({html.escape(str(t['mode']).upper())}) - Status: {html.escape(str(t['status']).upper())}\n"
             )
 
-    await message.answer(text, parse_mode="HTML")
+    await reply_command(message, text, parse_mode="HTML")
 
 # Tournament Registration Callbacks
 @router.callback_query(F.data.startswith("treg:"))
@@ -1347,9 +1388,7 @@ async def on_tournament_register(callback: CallbackQuery, bot: Bot):
     tid = callback.data.split(":")[1]
     user = callback.from_user
     # Anti-PM Lockout Check: block registration until player has opened Bot DM (/start)
-    try:
-        await bot.send_chat_action(chat_id=user.id, action="typing")
-    except Exception:
+    if not await MediaService.ensure_dm_open(bot, user.id):
         bot_uname = GameService._get_bot_username(bot).lstrip("@")
         await callback.answer(
             f"❌ Open Bot DM & tap /start first (t.me/{bot_uname}) so you can receive secret bowling turns!",

@@ -13,6 +13,7 @@ from database.json_manager import db
 from bot.services.tournament_service import TournamentService
 from bot.services.solo_tournament_service import SoloTournamentService
 from bot.services.host_tournament_service import HostTournamentService
+from bot.services.media_service import reply_command
 from bot.keyboards.admin_keyboards import get_admin_dashboard_keyboard
 from bot.middlewares.auth_middleware import is_admin_user, is_super_admin
 
@@ -49,12 +50,12 @@ async def cmd_administrator(message: Message):
     if not message.from_user:
         return
     if not await is_admin(message.from_user.id, message.from_user.username):
-        await message.answer("🚫 Access denied. Only Bot Admins can promote administrators.")
+        await reply_command(message, "🚫 Access denied. Only Bot Admins can promote administrators.")
         return
 
     target_id, target_uname = await _resolve_target_user(message)
     if not target_uname:
-        await message.answer("ℹ️ Usage: <code>/administrator @username</code> or reply to a user's message.", parse_mode="HTML")
+        await reply_command(message, "ℹ️ Usage: <code>/administrator @username</code> or reply to a user's message.", parse_mode="HTML")
         return
 
     clean_lower = target_uname.lower()
@@ -76,7 +77,7 @@ async def cmd_administrator(message: Message):
         "target": target_uname,
         "timestamp": time.time()
     })
-    await message.answer(f"✅ @{target_uname} is admin now")
+    await reply_command(message, f"✅ @{target_uname} is admin now")
 
 
 @router.message(Command("revoke_admin"))
@@ -84,18 +85,18 @@ async def cmd_revoke_admin(message: Message):
     if not message.from_user:
         return
     if not await is_admin(message.from_user.id, message.from_user.username):
-        await message.answer("🚫 Access denied. Only Bot Admins can revoke admin rights.")
+        await reply_command(message, "🚫 Access denied. Only Bot Admins can revoke admin rights.")
         return
 
     target_id, target_uname = await _resolve_target_user(message)
     if not target_uname:
-        await message.answer("ℹ️ Usage: <code>/revoke_admin @username</code> or reply to a user's message.", parse_mode="HTML")
+        await reply_command(message, "ℹ️ Usage: <code>/revoke_admin @username</code> or reply to a user's message.", parse_mode="HTML")
         return
 
     clean_lower = target_uname.lower()
     super_uname = settings.SUPER_ADMIN_USERNAME.lstrip("@").lower()
     if (target_id is not None and target_id == settings.SUPER_ADMIN_ID) or clean_lower == super_uname:
-        await message.answer("🚫 Cannot revoke Super Admin rights.")
+        await reply_command(message, "🚫 Cannot revoke Super Admin rights.")
         return
 
     admins = await db.load("admins")
@@ -111,7 +112,7 @@ async def cmd_revoke_admin(message: Message):
         removed = True
 
     if not removed:
-        await message.answer(f"ℹ️ @{target_uname} is not an admin.")
+        await reply_command(message, f"ℹ️ @{target_uname} is not an admin.")
         return
 
     await db.save("admins", admins)
@@ -122,7 +123,7 @@ async def cmd_revoke_admin(message: Message):
         "target": target_uname,
         "timestamp": time.time()
     })
-    await message.answer(f"🚫 @{target_uname} admin rights revoked.")
+    await reply_command(message, f"🚫 @{target_uname} admin rights revoked.")
 
 
 @router.message(Command("messege_push", "message_push"))
@@ -130,7 +131,7 @@ async def cmd_messege_push(message: Message, bot: Bot):
     if not message.from_user:
         return
     if not await is_admin(message.from_user.id, message.from_user.username):
-        await message.answer("🚫 Access denied. Only Bot Admins can push broadcast messages.")
+        await reply_command(message, "🚫 Access denied. Only Bot Admins can push broadcast messages.")
         return
 
     parts = (message.text or "").split(maxsplit=1)
@@ -138,7 +139,8 @@ async def cmd_messege_push(message: Message, bot: Bot):
     reply_msg = message.reply_to_message
 
     if not push_text and not reply_msg:
-        await message.answer(
+        await reply_command(
+            message,
             "ℹ️ <b>Usage:</b>\n"
             "• <code>/messege_push Your message here</code>\n"
             "• Or reply to any text/photo/video with <code>/messege_push</code>",
@@ -148,7 +150,7 @@ async def cmd_messege_push(message: Message, bot: Bot):
 
     users = await db.load("users")
     tournaments = await db.load("tournaments")
-    matches = await db.load("matches")
+    matches = await db.load_all_matches()
     sys_settings = await db.load("settings")
 
     dm_ids = {
@@ -211,7 +213,8 @@ async def cmd_messege_push(message: Message, bot: Bot):
         "target": f"dms={dm_sent},groups={grp_sent},failed={failed}",
         "timestamp": time.time()
     })
-    await message.answer(
+    await reply_command(
+        message,
         f"📢 <b>MESSAGE PUSH COMPLETE!</b>\n"
         f"✅ Delivered: <b>{dm_sent + grp_sent}</b> (👤 {dm_sent} DMs • 👥 {grp_sent} Groups)\n"
         f"❌ Failed: <b>{failed}</b>",
@@ -222,22 +225,22 @@ async def cmd_messege_push(message: Message, bot: Bot):
 @router.message(Command("delete"))
 async def cmd_delete_bot_message(message: Message, bot: Bot):
     if not message.from_user or not await is_admin(message.from_user.id, message.from_user.username):
-        await message.answer("🚫 Access denied. Only Bot Admins can delete bot messages.")
+        await reply_command(message, "🚫 Access denied. Only Bot Admins can delete bot messages.")
         return
 
     reply_msg = message.reply_to_message
     if not reply_msg:
-        await message.answer("ℹ️ Reply to any bot message with <code>/delete</code> to remove it.", parse_mode="HTML")
+        await reply_command(message, "ℹ️ Reply to any bot message with <code>/delete</code> to remove it.", parse_mode="HTML")
         return
 
     if not reply_msg.from_user or reply_msg.from_user.id != bot.id:
-        await message.answer("⚠️ You can only delete messages sent by the bot.")
+        await reply_command(message, "⚠️ You can only delete messages sent by the bot.")
         return
 
     try:
         await bot.delete_message(chat_id=message.chat.id, message_id=reply_msg.message_id)
     except Exception as e:
-        await message.answer(f"⚠️ Could not delete message: {e}")
+        await reply_command(message, f"⚠️ Could not delete message: {e}")
         return
 
     try:
@@ -246,16 +249,86 @@ async def cmd_delete_bot_message(message: Message, bot: Bot):
         pass
 
 def _get_process_ram_mb() -> Optional[float]:
-    """Reads current RSS memory in MB on Linux (/proc/self/status) or Unix rusage."""
+    """Return current process RSS memory in MB via lightweight stdlib metrics helper."""
+    from bot.services.system_metrics import get_process_memory_mb
+
+    ram_mb, _ = get_process_memory_mb()
+    return None if ram_mb is None else round(ram_mb, 1)
+
+
+_HEALTH_TICK_INTERVAL_SECONDS: float = 2.0
+_HEALTH_MAX_TICKS: int = 150
+_active_health_monitors: dict[int, dict] = {}
+
+
+def has_active_health_monitor(user_id: int) -> bool:
+    """Return True if an owner live /health ticker is active for `user_id`."""
+    entry = _active_health_monitors.get(user_id)
+    if not entry:
+        return False
+    task = entry.get("task")
+    return bool(task and not task.done())
+
+
+def _format_live_health_text(snap: dict, tick: int, active: bool = True, stop_reason: str = "") -> str:
+    """Format a compact text-only RAM & CPU status block with minimal string allocations."""
+    ram_val = snap.get("ram_mb")
+    peak_val = snap.get("peak_ram_mb")
+    ram_s = f"{ram_val:.1f} MB" if isinstance(ram_val, (int, float)) else "N/A"
+    peak_s = f"{peak_val:.1f} MB" if isinstance(peak_val, (int, float)) else "N/A"
+    cpu_pct = float(snap.get("cpu_pct") or 0.0)
+    cpu_norm = float(snap.get("cpu_norm_pct") or 0.0)
+    pulse = "🟢" if (tick % 2 == 1) else "🔵"
+    status_line = f"{pulse} LIVE (Tick #{tick})" if active else f"⏸️ STOPPED ({stop_reason or 'Done'})"
+    return (
+        f"🖥️ <b>BOT LIVE HEALTH</b> • {status_line}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"💾 <b>RAM:</b> <code>{ram_s}</code> (Peak: <code>{peak_s}</code>)\n"
+        f"⚙️ <b>CPU:</b> <code>{cpu_pct:.1f}%</code> (Total: <code>{cpu_norm:.1f}%</code>)\n"
+        f"🏏 <b>Active:</b> {snap.get('active_matches', 0)} matches • {snap.get('pending_balls', 0)} balls buf\n"
+        f"🗂️ <b>Cache:</b> {snap.get('db_cached_tables', 0)} DB tables • {snap.get('avatar_cache', 0)} avatars\n"
+        f"<i>Updates every {int(_HEALTH_TICK_INTERVAL_SECONDS)}s • Send any other /command to stop</i>"
+    )
+
+
+async def stop_health_monitor(user_id: int, reason: str = "Stopped on new command") -> bool:
+    """Stop any live /health monitor task for `user_id` and mark its message stopped."""
+    entry = _active_health_monitors.pop(user_id, None)
+    if not entry:
+        return False
+    task = entry.get("task")
+    cur_task = None
     try:
-        with open("/proc/self/status", "r", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("VmRSS:"):
-                    kb = int(line.split()[1])
-                    return round(kb / 1024.0, 1)
-    except Exception:
+        cur_task = asyncio.current_task()
+    except RuntimeError:
         pass
-    return None
+    if task and not task.done() and task is not cur_task:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    bot = entry.get("bot")
+    chat_id = entry.get("chat_id")
+    message_id = entry.get("message_id")
+    if bot is not None and chat_id is not None and message_id is not None:
+        from bot.services.system_metrics import collect_runtime_metrics
+
+        snap = collect_runtime_metrics(entry.get("prev_cpu"), entry.get("prev_wall"))
+        stopped_text = _format_live_health_text(snap, entry.get("tick", 0), active=False, stop_reason=reason)
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=stopped_text,
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+    return True
 
 async def _build_system_health_report(bot: Optional[Bot] = None) -> str:
     """Performs a single lightweight health check across all bot, DB, API, engine, and asset subsystems."""
@@ -327,11 +400,16 @@ async def _build_system_health_report(bot: Optional[Bot] = None) -> str:
         issues.append("Admin panel frontend dist/index.html missing")
 
     # 4. Game Engine & Live Sessions
-    active_matches = len(GameService.active_matches)
-    turn_timers = len(GameService._turn_timers)
+    from bot.services.system_metrics import collect_runtime_metrics
+
+    snap = collect_runtime_metrics()
+    active_matches = snap["active_matches"]
+    turn_timers = snap["turn_timers"]
     countdowns = len(SoloTournamentService._running_countdowns)
+    pending_balls = snap["pending_balls"]
     engine_line = (
-        f"✅ Game Engine: Ready ({active_matches} Live • {turn_timers} Timers • {countdowns} Countdowns)"
+        f"✅ Game Engine: Ready ({active_matches} Live • {turn_timers} Timers • "
+        f"{countdowns} Countdowns • {pending_balls} Buffered Balls)"
     )
     mm_line = "✅ Matchmaking: Open" if matchmaking else "⚠️ Matchmaking: Paused in Settings"
     if not matchmaking:
@@ -359,18 +437,24 @@ async def _build_system_health_report(bot: Optional[Bot] = None) -> str:
     # 6. Background & Counts
     users = await db.load("users")
     tournaments = await db.load("tournaments")
-    matches = await db.load("matches")
+    matches = await db.load_all_matches()
     known_groups = len(sys_settings.get("known_groups", []))
     keep_alive_set = bool(
         os.environ.get("KEEP_ALIVE_URL")
         or os.environ.get("RENDER_EXTERNAL_URL")
         or os.environ.get("SPACE_HOST")
     )
-    ram_mb = _get_process_ram_mb()
-    ram_txt = f" • RAM: <b>{ram_mb} MB / 512 MB</b>" if ram_mb is not None else ""
+    ram_mb = snap.get("ram_mb")
+    peak_mb = snap.get("peak_ram_mb")
+    ram_txt = (
+        f" • RAM: <b>{ram_mb:.1f} MB</b>" + (f" (Peak {peak_mb:.1f} MB)" if peak_mb is not None else "")
+        if ram_mb is not None
+        else ""
+    )
     bg_line = (
         f"✅ Background: Keep-Alive {'On' if keep_alive_set else 'Local'} • "
-        f"Avatar Cache: {len(MediaService._avatar_cache)}/{MediaService.MAX_AVATAR_CACHE}{ram_txt}"
+        f"Avatar Cache: {len(MediaService._avatar_cache)}/{MediaService.MAX_AVATAR_CACHE} • "
+        f"DB Cache: {snap.get('db_cached_tables', 0)} tbls{ram_txt}"
     )
 
     verdict = (
@@ -401,7 +485,7 @@ async def _build_system_health_report(bot: Optional[Bot] = None) -> str:
 @router.message(Command("start_bot"))
 async def cmd_start_bot(message: Message):
     if not is_super_admin(message.from_user.id, message.from_user.username):
-        await message.answer("🚫 Access denied. Only the Bot Owner can start the bot.")
+        await reply_command(message, "🚫 Access denied. Only the Bot Owner can start the bot.")
         return
 
     sys_settings = await db.load("settings")
@@ -416,7 +500,8 @@ async def cmd_start_bot(message: Message):
         "timestamp": time.time()
     })
     health_report = await _build_system_health_report(getattr(message, "bot", None))
-    await message.answer(
+    await reply_command(
+        message,
         f"✅ <b>BOT STARTED!</b>\n"
         f"The bot is now active and accepting commands from all players.\n\n"
         f"{health_report}",
@@ -426,7 +511,7 @@ async def cmd_start_bot(message: Message):
 @router.message(Command("stop_bot"))
 async def cmd_stop_bot(message: Message, bot: Bot):
     if not is_super_admin(message.from_user.id, message.from_user.username):
-        await message.answer("🚫 Access denied. Only the Bot Owner can stop the bot.")
+        await reply_command(message, "🚫 Access denied. Only the Bot Owner can stop the bot.")
         return
 
     sys_settings = await db.load("settings")
@@ -460,17 +545,17 @@ async def cmd_stop_bot(message: Message, bot: Bot):
             except Exception:
                 pass
 
-    await message.answer("🛑 <b>BOT STOPPED!</b>\n\nMaintenance mode enabled. Scorecards for ongoing matches have been displayed. Regular players cannot interact until you run /start_bot.", parse_mode="HTML")
+    await reply_command(message, "🛑 <b>BOT STOPPED!</b>\n\nMaintenance mode enabled. Scorecards for ongoing matches have been displayed. Regular players cannot interact until you run /start_bot.", parse_mode="HTML")
 
 @router.message(Command("admin"))
 async def cmd_admin(message: Message):
     if not await is_admin(message.from_user.id, message.from_user.username):
-        await message.answer("🚫 Access denied. Super Admin privileges required.")
+        await reply_command(message, "🚫 Access denied. Super Admin privileges required.")
         return
 
     users = await db.load("users")
     tournaments = await db.load("tournaments")
-    matches = await db.load("matches")
+    matches = await db.load_all_matches()
     hosts = await db.load("hosts")
 
     text = (
@@ -493,7 +578,7 @@ async def cmd_admin(message: Message):
         f"• <code>/start_bot</code> - Enable bot for all users\n"
         f"• <code>/stop_bot</code> - Pause/stop bot for maintenance"
     )
-    await message.answer(text, reply_markup=get_admin_dashboard_keyboard(), parse_mode="HTML")
+    await reply_command(message, text, reply_markup=get_admin_dashboard_keyboard(), parse_mode="HTML")
 
 @router.message(Command("createtournament"))
 async def cmd_create_tournament(message: Message):
@@ -525,7 +610,8 @@ async def cmd_create_tournament(message: Message):
         f"ℹ️ <i>To link this tournament to a specific group, go to that group and type:</i>\n<code>/setgroup {t_id}</code>\n"
     )
 
-    await message.answer(
+    await reply_command(
+        message,
         f"✅ <b>Tournament Created!</b>\n\n"
         f"🏆 Name: <b>{t['name']}</b>\n"
         f"🆔 ID: <code>{t_id}</code>\n"
@@ -542,32 +628,33 @@ async def cmd_set_group(message: Message):
     Allows playing tournaments in any group on demand.
     """
     if message.chat.type not in ["group", "supergroup"]:
-        await message.answer("⚠️ This command must be used inside the Telegram group where you want to play.")
+        await reply_command(message, "⚠️ This command must be used inside the Telegram group where you want to play.")
         return
 
     args = message.text.split()
     if len(args) < 2:
-        await message.answer("Usage: <code>/setgroup &lt;tournament_id&gt;</code>", parse_mode="HTML")
+        await reply_command(message, "Usage: <code>/setgroup &lt;tournament_id&gt;</code>", parse_mode="HTML")
         return
 
     t_id = args[1]
     tournaments = await db.load("tournaments")
     t = tournaments.get(t_id)
     if not t:
-        await message.answer("❌ Tournament not found.")
+        await reply_command(message, "❌ Tournament not found.")
         return
 
     # Check permission (Super Admin or authorized host)
     user_id = message.from_user.id
     is_auth_host = await HostTournamentService.is_host_authorized(user_id, t_id)
     if not await is_admin(user_id, message.from_user.username) and not is_auth_host:
-        await message.answer("🚫 You are not authorized to configure this tournament.")
+        await reply_command(message, "🚫 You are not authorized to configure this tournament.")
         return
 
     t["group_chat_id"] = message.chat.id
     await db.save("tournaments", tournaments)
 
-    await message.answer(
+    await reply_command(
+        message,
         f"🏟️ <b>ARENA SET SUCCESSFULLY!</b>\n\n"
         f"🏆 Tournament: <b>{t['name']}</b> (<code>{t_id}</code>)\n"
         f"📍 Group: <b>{message.chat.title or message.chat.id}</b>\n\n"
@@ -601,12 +688,12 @@ async def cmd_start_solo(message: Message, bot: Bot):
                     break
 
     if not t_id:
-        await message.answer("Usage: <code>/startsolo &lt;tournament_id&gt;</code> (or run in a group that has an active solo tournament)", parse_mode="HTML")
+        await reply_command(message, "Usage: <code>/startsolo &lt;tournament_id&gt;</code> (or run in a group that has an active solo tournament)", parse_mode="HTML")
         return
 
     t = tournaments.get(t_id)
     if not t:
-        await message.answer("Tournament not found.")
+        await reply_command(message, "Tournament not found.")
         return
 
     # If run in group and tournament had no group set, bind it now!
@@ -616,7 +703,7 @@ async def cmd_start_solo(message: Message, bot: Bot):
 
     group_id = t.get("group_chat_id", message.chat.id)
     success, msg = await SoloTournamentService.start_countdown(t_id, bot, group_id)
-    await message.answer(msg)
+    await reply_command(message, msg)
 
 @router.message(Command("cancelsolo"))
 async def cmd_cancel_solo(message: Message, bot: Bot):
@@ -637,11 +724,11 @@ async def cmd_cancel_solo(message: Message, bot: Bot):
                 break
 
     if not t_id:
-        await message.answer("Usage: <code>/cancelsolo &lt;tournament_id&gt;</code>", parse_mode="HTML")
+        await reply_command(message, "Usage: <code>/cancelsolo &lt;tournament_id&gt;</code>", parse_mode="HTML")
         return
 
     success, msg = await SoloTournamentService.cancel_countdown(t_id, bot, message.from_user.id)
-    await message.answer(msg)
+    await reply_command(message, msg)
 
 @router.message(Command("players"))
 async def cmd_admin_players(message: Message):
@@ -658,7 +745,7 @@ async def cmd_admin_players(message: Message):
         status = "🚫 Banned" if u.get("is_banned") else "✅ Active"
         uname = html.escape(str(u.get("username") or uid))
         text += f"{idx}. @{uname} (ID: <code>{html.escape(str(uid))}</code>) - {s.get('matches_won', 0)}W/{s.get('matches_played', 0)}M [{status}]\n"
-    await message.answer(text, parse_mode="HTML")
+    await reply_command(message, text, parse_mode="HTML")
 
 @router.message(Command("hosts"))
 async def cmd_admin_hosts(message: Message):
@@ -676,7 +763,7 @@ async def cmd_admin_hosts(message: Message):
             status = "Authorized" if h.get("is_active", True) else "Revoked"
             uname = html.escape(str(h.get("username") or uid))
             text += f"{idx}. @{uname} (ID: <code>{html.escape(str(uid))}</code>) - [{status}]\n"
-    await message.answer(text, parse_mode="HTML")
+    await reply_command(message, text, parse_mode="HTML")
 
 @router.message(Command("matches"))
 async def cmd_admin_matches(message: Message):
@@ -685,7 +772,7 @@ async def cmd_admin_matches(message: Message):
     if not await is_admin(message.from_user.id, message.from_user.username):
         return
 
-    matches = await db.load("matches")
+    matches = await db.load_all_matches()
     text = f"⚔️ <b>RECENT MATCHES ({len(matches)})</b>\n\n"
     if not matches:
         text += "No matches recorded yet."
@@ -695,7 +782,7 @@ async def cmd_admin_matches(message: Message):
             p2 = html.escape(str(m.get("player2_username") or "Player 2"))
             st = html.escape(str(m.get("status") or "unknown").upper())
             text += f"{idx}. <code>{html.escape(str(mid))}</code>: @{p1} vs @{p2} [{st}]\n"
-    await message.answer(text, parse_mode="HTML")
+    await reply_command(message, text, parse_mode="HTML")
 
 @router.message(Command("systemstats"))
 async def cmd_systemstats(message: Message):
@@ -705,7 +792,96 @@ async def cmd_systemstats(message: Message):
         return
 
     report = await _build_system_health_report(getattr(message, "bot", None))
-    await message.answer(report, parse_mode="HTML")
+    await reply_command(message, report, parse_mode="HTML")
+
+
+async def _run_health_monitor_loop(user_id: int, chat_id: int, message_id: int, bot: Bot) -> None:
+    """Background low-RAM ticker that edits owner's text /health message until stopped."""
+    from bot.services.system_metrics import collect_runtime_metrics
+
+    try:
+        from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+    except Exception:
+        TelegramBadRequest = TelegramForbiddenError = TelegramRetryAfter = ()
+
+    try:
+        for tick in range(2, _HEALTH_MAX_TICKS + 2):
+            await asyncio.sleep(_HEALTH_TICK_INTERVAL_SECONDS)
+            entry = _active_health_monitors.get(user_id)
+            if not entry or entry.get("message_id") != message_id:
+                return
+            snap = collect_runtime_metrics(entry.get("prev_cpu"), entry.get("prev_wall"))
+            entry["prev_cpu"] = snap["cpu_time"]
+            entry["prev_wall"] = snap["wall_time"]
+            entry["tick"] = tick
+            text = _format_live_health_text(snap, tick=tick, active=True)
+            try:
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=text,
+                    parse_mode="HTML",
+                )
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(float(getattr(e, "retry_after", 2.0)) + 0.5)
+            except TelegramForbiddenError:
+                _active_health_monitors.pop(user_id, None)
+                return
+            except TelegramBadRequest as e:
+                err_low = str(e).lower()
+                if "not modified" in err_low:
+                    continue
+                _active_health_monitors.pop(user_id, None)
+                return
+            except Exception:
+                _active_health_monitors.pop(user_id, None)
+                return
+    except asyncio.CancelledError:
+        return
+    else:
+        entry = _active_health_monitors.get(user_id)
+        if entry and entry.get("message_id") == message_id:
+            await stop_health_monitor(user_id, reason="Auto-paused after 5m")
+
+
+@router.message(Command("health"))
+async def cmd_health(message: Message):
+    """Owner-only live text RAM & CPU monitor that auto-stops on any other command."""
+    if not message.from_user:
+        return
+    user = message.from_user
+    if not is_super_admin(user.id, getattr(user, "username", None)):
+        if getattr(message.chat, "type", None) == "private":
+            await reply_command(message, "🚫 Access denied. Bot Owner privileges required.")
+        return
+
+    bot = getattr(message, "bot", None)
+    if bot is None:
+        return
+
+    await stop_health_monitor(user.id, reason="Restarted")
+
+    from bot.services.system_metrics import collect_runtime_metrics
+
+    snap = collect_runtime_metrics()
+    text = _format_live_health_text(snap, tick=1, active=True)
+    sent = await reply_command(message, text, parse_mode="HTML")
+    msg_id = getattr(sent, "message_id", None)
+    if not isinstance(msg_id, int):
+        return
+
+    chat_id = getattr(getattr(sent, "chat", None), "id", None) or message.chat.id
+    entry = {
+        "bot": bot,
+        "chat_id": chat_id,
+        "message_id": msg_id,
+        "prev_cpu": snap["cpu_time"],
+        "prev_wall": snap["wall_time"],
+        "tick": 1,
+        "task": None,
+    }
+    _active_health_monitors[user.id] = entry
+    entry["task"] = asyncio.create_task(_run_health_monitor_loop(user.id, chat_id, msg_id, bot))
 
 @router.callback_query(F.data.startswith("admin:"))
 async def on_admin_callback(callback: CallbackQuery):
@@ -721,7 +897,7 @@ async def on_admin_callback(callback: CallbackQuery):
         await callback.answer(f"Backup created: {os.path.basename(path)}", show_alert=True)
     elif action == "systemstats":
         users = await db.load("users")
-        matches = await db.load("matches")
+        matches = await db.load_all_matches()
         await callback.answer(f"Players: {len(users)} | Matches: {len(matches)}", show_alert=True)
     elif action == "players":
         users = await db.load("users")
@@ -746,7 +922,7 @@ async def on_admin_callback(callback: CallbackQuery):
         await callback.message.reply("\n".join(lines), parse_mode="HTML")
         await callback.answer()
     elif action == "matches":
-        matches = await db.load("matches")
+        matches = await db.load_all_matches()
         await callback.message.reply(f"Total matches: {len(matches)}. Use /matches to list.", parse_mode="HTML")
         await callback.answer()
     elif action == "settings":

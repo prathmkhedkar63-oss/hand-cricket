@@ -50,7 +50,7 @@ async def get_audit_logs(limit: int = 50, auth: dict = Depends(verify_token)):
 @router.get("/overview")
 async def get_system_overview(request: Request, auth: dict = Depends(verify_token)):
     users = await db.load("users")
-    matches = await db.load("matches")
+    matches = await db.load_all_matches()
     tournaments = await db.load("tournaments")
     hosts = await db.load("hosts")
 

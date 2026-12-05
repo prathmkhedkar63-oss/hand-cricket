@@ -14,6 +14,7 @@ class DataValidator:
         "tournaments",
         "participants",
         "teams",
+        "active_matches",
         "matches",
         "innings",
         "ball_history",

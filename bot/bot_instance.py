@@ -28,7 +28,7 @@ def create_dispatcher() -> Dispatcher:
     dp.update.middleware(AuthMiddleware())
     return dp
 
-async def setup_bot_commands(bot: Bot):
+async def setup_bot_commands(bot: Bot, skip_if_unchanged: bool = False):
     """
     Registers native Telegram command lists for the bot menu popup in both private chats and groups.
     """
@@ -54,6 +54,7 @@ async def setup_bot_commands(bot: Bot):
         BotCommand(command="revoke_admin", description="Admin: Revoke bot admin rights"),
         BotCommand(command="messege_push", description="Admin: Broadcast message to DMs & groups"),
         BotCommand(command="delete", description="Admin: Reply to delete a bot message"),
+        BotCommand(command="health", description="Owner: Live RAM & CPU monitor"),
     ]
 
     # Group chat commands
@@ -109,6 +110,22 @@ async def setup_bot_commands(bot: Bot):
 
     try:
         import asyncio
+        import hashlib
+        cmd_sig = ""
+        if skip_if_unchanged:
+            from database.json_manager import db
+            raw_sig = "|".join(
+                f"{scope}:{c.command}:{c.description}"
+                for scope, cmds in (("d", default_commands), ("p", private_commands), ("g", group_commands))
+                for c in cmds
+            )
+            bot_id = getattr(bot, "id", 0)
+            cmd_sig = f"{bot_id}:{hashlib.blake2b(raw_sig.encode('utf-8'), digest_size=12).hexdigest()}"
+            sys_settings = await db.load("settings")
+            if isinstance(sys_settings, dict) and sys_settings.get("commands_hash") == cmd_sig:
+                logger.info("Telegram native command lists unchanged; skipped redundant startup API sync.")
+                return
+
         async def _reg(cmds, scope):
             await bot.set_my_commands(cmds, scope=scope)
         await asyncio.gather(
@@ -116,6 +133,12 @@ async def setup_bot_commands(bot: Bot):
             _reg(private_commands, BotCommandScopeAllPrivateChats()),
             _reg(group_commands, BotCommandScopeAllGroupChats()),
         )
+        if skip_if_unchanged and cmd_sig:
+            from database.json_manager import db
+            sys_settings = await db.load("settings")
+            if isinstance(sys_settings, dict):
+                sys_settings["commands_hash"] = cmd_sig
+                await db.save("settings", sys_settings)
         logger.info("Telegram native command lists successfully registered.")
     except Exception as e:
         logger.warning(f"Could not register Telegram bot commands: {e}")

@@ -17,11 +17,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app \
     MALLOC_ARENA_MAX=2 \
     MALLOC_MMAP_THRESHOLD_=65536 \
-    MALLOC_TRIM_THRESHOLD_=65536
+    MALLOC_TRIM_THRESHOLD_=65536 \
+    MALLOC_CONF="dirty_decay_ms:5000,muzzy_decay_ms:5000" \
+    LD_PRELOAD=/usr/local/lib/libjemalloc.so.2
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     fonts-dejavu-core \
+    libjemalloc2 \
+    && ln -sf /usr/lib/*-linux-gnu/libjemalloc.so.2 /usr/local/lib/libjemalloc.so.2 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

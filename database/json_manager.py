@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import shutil
@@ -11,6 +12,11 @@ from config.settings import settings
 from database.file_locker import locker
 from database.backup import BackupManager
 from database.validators import DataValidator, ValidationError
+
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
 
 logger = logging.getLogger("json_manager")
 
@@ -30,6 +36,7 @@ class JSONDatabaseManager:
         "tournaments": {},     # tournament_id -> tournament dict
         "participants": [],    # list of participant dicts
         "teams": {},           # tournament_id -> {"Team A": [...], "Team B": [...]}
+        "active_matches": {},  # live match_id -> match dict (split from historical matches)
         "matches": {},         # match_id -> match dict
         "innings": {},         # innings_id -> innings dict
         "ball_history": [],    # list of ball event dicts
@@ -63,7 +70,17 @@ class JSONDatabaseManager:
         "notifications": 100,
         "audit_logs": 300
     }
-    COLD_TABLES = {"audit_logs", "ball_history", "notifications", "reports", "leaderboard", "hosts", "admins"}
+    COLD_TABLES = {
+        "audit_logs",
+        "ball_history",
+        "notifications",
+        "reports",
+        "leaderboard",
+        "hosts",
+        "admins",
+        "participants",
+        "teams",
+    }
 
     def _set_cache(self, table: str, data: Any) -> Any:
         self._cache[table] = data
@@ -76,8 +93,23 @@ class JSONDatabaseManager:
             if tbl in self._cache:
                 self._cache.pop(tbl, None)
                 self._cache_access.pop(tbl, None)
+                self._last_written_digest.pop(tbl, None)
+                self._table_versions[tbl] = self._table_versions.get(tbl, 0) + 1
                 removed += 1
         return removed
+
+    def table_version(self, table: str) -> int:
+        """Returns monotonic mutation/eviction version for a table (0 if unchanged)."""
+        return self._table_versions.get(table, 0)
+
+    async def load_all_matches(self) -> Dict[str, Any]:
+        """Return merged view of archived `"matches"` and live `"active_matches"`."""
+        completed = await self.load("matches")
+        active = await self.load("active_matches")
+        merged = dict(completed) if isinstance(completed, dict) else {}
+        if isinstance(active, dict) and active:
+            merged.update(active)
+        return merged
 
     def evict_cold_caches(self) -> int:
         """Evicts cold admin/log tables from in-memory cache so RAM stays lean on Render Free Tier."""
@@ -111,6 +143,8 @@ class JSONDatabaseManager:
         self._pg_failed: bool = False
         self._cache: Dict[str, Any] = {}
         self._cache_access: Dict[str, float] = {}
+        self._last_written_digest: Dict[str, bytes] = {}
+        self._table_versions: Dict[str, int] = {}
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.backup_manager = BackupManager(self.data_dir, self.backup_dir, settings.MAX_BACKUP_COPIES)
         self.initialize_tables()
@@ -238,13 +272,35 @@ class JSONDatabaseManager:
                 self._atomic_write_sync(file_path, default_content)
                 logger.info(f"Initialized table file: {file_path.name}")
 
-    def _atomic_write_sync(self, file_path: Path, data: Any):
-        """Synchronous atomic file write using temp file and rename."""
+    @staticmethod
+    def _serialize_bytes(data: Any) -> bytes:
+        """Uses C orjson (when installed) or CPython _json to serialize directly to UTF-8 bytes."""
+        if _orjson is not None:
+            try:
+                return _orjson.dumps(data, option=_orjson.OPT_NON_STR_KEYS)
+            except TypeError:
+                pass
+        return json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    @staticmethod
+    def _serialize_json_str(data: Any) -> str:
+        """Uses CPython's C _json encoder (or orjson) instead of Python's pure-Python dump iterator."""
+        return JSONDatabaseManager._serialize_bytes(data).decode("utf-8")
+
+    @staticmethod
+    def _loads_bytes(raw: bytes) -> Any:
+        if _orjson is not None:
+            return _orjson.loads(raw)
+        return json.loads(raw)
+
+    def _atomic_write_sync(self, file_path: Path, data: Any, payload_bytes: Optional[bytes] = None):
+        """Synchronous atomic binary file write using pre-serialized UTF-8 bytes and atomic rename."""
+        raw = payload_bytes if payload_bytes is not None else self._serialize_bytes(data)
         temp_file = None
         try:
-            with tempfile.NamedTemporaryFile("w", dir=self.data_dir, delete=False, encoding="utf-8") as tf:
+            with tempfile.NamedTemporaryFile("wb", dir=self.data_dir, delete=False) as tf:
                 temp_file = Path(tf.name)
-                json.dump(data, tf, separators=(",", ":"), ensure_ascii=False)
+                tf.write(raw)
                 tf.flush()
                 os.fsync(tf.fileno())
             os.replace(temp_file, file_path)
@@ -268,26 +324,26 @@ class JSONDatabaseManager:
                 return default_data
 
             try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except (json.JSONDecodeError, OSError) as e:
+                with open(file_path, "rb") as f:
+                    return self._loads_bytes(f.read())
+            except (json.JSONDecodeError, ValueError, OSError, UnicodeDecodeError) as e:
                 logger.error(f"Corruption detected in {table}.json: {e}. Attempting backup recovery...")
                 restored = self.backup_manager.restore_latest_backup(f"{table}.json")
                 if restored:
-                    with open(file_path, "r", encoding="utf-8") as f:
-                        return json.load(f)
+                    with open(file_path, "rb") as f:
+                        return self._loads_bytes(f.read())
                 else:
                     logger.warning(f"Recovery failed for {table}.json. Reinitializing with default schema.")
                     default_data = self.DEFAULT_SCHEMAS.get(table, {})
                     self._atomic_write_sync(file_path, default_data)
                     return default_data
 
-    def save_sync(self, table: str, data: Any):
+    def save_sync(self, table: str, data: Any, payload_bytes: Optional[bytes] = None):
         """Synchronously saves table data atomically with thread lock."""
         file_path = self.get_file_path(table)
         lock = locker.get_thread_lock(table)
         with lock:
-            self._atomic_write_sync(file_path, data)
+            self._atomic_write_sync(file_path, data, payload_bytes=payload_bytes)
 
     async def load(self, table: str) -> Any:
         """Asynchronously loads table data using in-memory cache with external DB / disk fallback."""
@@ -338,12 +394,17 @@ class JSONDatabaseManager:
                 data = data[-cap:]
 
         self._set_cache(table, data)
+        self._table_versions[table] = self._table_versions.get(table, 0) + 1
         async_lock = locker.get_async_lock(table)
         async with async_lock:
+            payload_bytes = self._serialize_bytes(data)
+            digest = hashlib.blake2b(payload_bytes, digest_size=16).digest()
             pool = await self._get_pg_pool()
+            if self._last_written_digest.get(table) == digest and (pool is not None or self.get_file_path(table).exists()):
+                return
             if pool is not None:
                 try:
-                    payload_json = json.dumps(data, ensure_ascii=False)
+                    payload_str = payload_bytes.decode("utf-8")
                     async with pool.acquire() as conn:
                         await conn.execute(
                             """
@@ -353,15 +414,17 @@ class JSONDatabaseManager:
                             SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at
                             """,
                             table,
-                            payload_json,
+                            payload_str,
                             time.time(),
                         )
+                    self._last_written_digest[table] = digest
                     return
                 except Exception as e:
                     logger.warning(f"External DB save failed for '{table}', falling back to JSON: {e}")
 
             loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, self.save_sync, table, data)
+            await loop.run_in_executor(None, self.save_sync, table, data, payload_bytes)
+            self._last_written_digest[table] = digest
 
     # Helper operations
     async def get(self, table: str, key: str, default: Any = None) -> Any:

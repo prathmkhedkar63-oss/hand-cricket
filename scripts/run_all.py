@@ -12,15 +12,12 @@ import ctypes
 import gc
 import logging
 import os
-import sys
 import time
-import uvicorn
 from aiogram import Bot
 from config.settings import settings
 from database.json_manager import db
 from bot import setup_bot
 from bot.services.solo_tournament_service import SoloTournamentService
-from backend.main import app
 
 logging.basicConfig(
     level=logging.INFO,
@@ -29,6 +26,8 @@ logging.basicConfig(
 logger = logging.getLogger("main_runner")
 
 async def run_fastapi():
+    import uvicorn
+    from backend.main import app
     config = uvicorn.Config(
         app=app,
         host=settings.API_HOST,
@@ -50,18 +49,19 @@ async def run_bot(bot: Bot, dp):
         await bot.me()
     except Exception:
         pass
-    # Register native Telegram command list popups
+    # Register native Telegram command list popups (skips redundant API sync if schema hash matches)
     from bot.bot_instance import setup_bot_commands
-    await setup_bot_commands(bot)
+    await setup_bot_commands(bot, skip_if_unchanged=True)
 
     # Recover any in-progress matches & solo tournament countdowns interrupted by restart
     from bot.services.game_service import GameService
     await GameService.recover_active_matches()
     await SoloTournamentService.recover_active_countdowns(bot)
 
-    webhook_url = settings.resolve_webhook_url()
+    webhook_url = settings.resolve_webhook_url() if settings.API_ENABLED else None
     used_updates = dp.resolve_used_update_types()
     if webhook_url:
+        from backend.main import app
         secret = settings.resolve_webhook_secret()
         app.state.webhook_secret = secret
         await asyncio.sleep(2)
@@ -85,7 +85,9 @@ async def run_bot(bot: Bot, dp):
             return
         logger.warning("Falling back to Telegram long polling after webhook registration failures.")
 
-    app.state.webhook_enabled = False
+    if settings.API_ENABLED:
+        from backend.main import app
+        app.state.webhook_enabled = False
     try:
         await bot.delete_webhook(drop_pending_updates=False)
     except Exception:
@@ -122,17 +124,26 @@ async def keep_alive_worker():
             logger.debug(f"Keep-alive ping failed: {e}")
         await asyncio.sleep(600)  # Every 10 minutes (keeps Render free tier awake)
 
+_LIBC = None
+if sys.platform.startswith("linux"):
+    try:
+        _LIBC = ctypes.CDLL("libc.so.6")
+    except Exception:
+        _LIBC = None
+
+
 def _trim_process_memory() -> None:
     """Runs garbage collection and returns freed heap pages to the OS on Linux."""
     gc.collect()
-    if sys.platform.startswith("linux"):
+    if _LIBC is not None:
         try:
-            ctypes.CDLL("libc.so.6").malloc_trim(0)
+            _LIBC.malloc_trim(0)
         except Exception:
             pass
 
 async def memory_cleanup_worker():
-    """Periodically prunes cold/idle DB, avatar, toss, and middleware caches for Render 512MB RAM."""
+    """Periodically prunes cold/idle DB, avatar, PIL surface, toss, and middleware caches for 512MB RAM."""
+    from bot.services.game_service import GameService
     from bot.services.media_service import MediaService
     from bot.middlewares.auth_middleware import AuthMiddleware
     from bot.middlewares.rate_limit_middleware import RateLimitMiddleware
@@ -141,16 +152,15 @@ async def memory_cleanup_worker():
         await asyncio.sleep(300)  # Every 5 minutes
         try:
             now = time.time()
-            MediaService.prune_caches(force_gc=False)
+            is_idle = not GameService.active_matches and not SoloTournamentService._running_countdowns
+            MediaService.prune_caches(force_gc=is_idle)
             db.evict_cold_caches()
-            db.evict_idle_caches(300.0)
+            db.evict_idle_caches(180.0 if is_idle else 300.0)
             RateLimitMiddleware.prune_all(now)
             SoloTournamentService.prune_stale(3600.0)
 
             # Prune expired seen-user cache and stale coin tosses
-            expired_seen = [uid for uid, (ts, _) in AuthMiddleware._seen_users.items() if now - ts > AuthMiddleware.SEEN_USER_TTL]
-            for uid in expired_seen:
-                AuthMiddleware._seen_users.pop(uid, None)
+            AuthMiddleware.prune_expired(now)
             stale_toss = [k for k, v in _active_tosses.items() if now - v.get("created_at", 0) > 300]
             for k in stale_toss:
                 _active_tosses.pop(k, None)
@@ -170,30 +180,42 @@ async def main():
     ext_connected = await db.init_external_db()
     logger.info(f"Database ready (mode={'postgresql' if ext_connected else 'local_json'}).")
 
-    # 2. Setup Bot and attach to FastAPI state for Webhook + Admin Broadcast
+    # 2. Setup Bot and conditionally attach to FastAPI state for Webhook + Admin Broadcast
     bot, dp = setup_bot()
-    app.state.bot = bot
-    app.state.dp = dp
-    app.state.webhook_secret = settings.resolve_webhook_secret()
-    app.state.webhook_enabled = bool(settings.resolve_webhook_url())
+    if settings.API_ENABLED:
+        from backend.main import app
+        app.state.bot = bot
+        app.state.dp = dp
+        app.state.webhook_secret = settings.resolve_webhook_secret()
+        app.state.webhook_enabled = bool(settings.resolve_webhook_url())
     _trim_process_memory()
-    # Freeze permanent startup module/schema objects so Gen-2 GC sweeps skip ~200k framework objects
+    # Freeze permanent startup module/schema objects and slightly widen gen0 GC threshold to reduce pauses
     gc.freeze()
+    gc.set_threshold(1200, 12, 12)
 
-    # 3. Concurrently run FastAPI Admin API, Aiogram Bot, Keep-Alive Pinger, and Periodic RAM Cleanup
+    # 3. Concurrently run Bot, optional FastAPI Admin API, Keep-Alive Pinger, and Periodic RAM Cleanup
     from bot.services.game_service import GameService
+    tasks = [
+        run_bot(bot, dp),
+        keep_alive_worker(),
+        memory_cleanup_worker(),
+    ]
+    if settings.API_ENABLED:
+        tasks.insert(0, run_fastapi())
     try:
-        await asyncio.gather(
-            run_fastapi(),
-            run_bot(bot, dp),
-            keep_alive_worker(),
-            memory_cleanup_worker()
-        )
+        await asyncio.gather(*tasks)
     finally:
         await GameService.flush_pending_balls()
         await db.close()
+        executor.shutdown(wait=False)
 
 if __name__ == "__main__":
+    if sys.platform.startswith("linux"):
+        try:
+            import uvloop
+            uvloop.install()
+        except Exception:
+            pass
     try:
         asyncio.run(main())
     except (KeyboardInterrupt, SystemExit):

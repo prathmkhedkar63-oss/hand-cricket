@@ -9,7 +9,14 @@ async def test_health_endpoint():
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         res = await ac.get("/health")
         assert res.status_code == 200
-        assert res.json()["status"] == "healthy"
+        data = res.json()
+        assert data["status"] == "healthy"
+        assert "ram_mb" in data and (data["ram_mb"] is None or data["ram_mb"] > 0)
+        assert "peak_ram_mb" in data
+        assert "cpu_pct" in data
+        assert "active_matches" in data
+        assert "pending_balls" in data
+        assert "db_cached_tables" in data
 
 @pytest.mark.asyncio
 async def test_admin_auth_and_overview():
@@ -143,3 +150,82 @@ async def test_webhook_broadcast_and_backup_download():
         if "old_groups" in locals():
             sys_s["known_groups"] = old_groups
             await db.save("settings", sys_s)
+
+
+@pytest.mark.asyncio
+async def test_match_detail_includes_unflushed_pending_balls():
+    from bot.services.game_service import GameService
+    from database.json_manager import db
+
+    mid = "api_live_pending_test"
+    transport = ASGITransport(app=app)
+    try:
+        matches = await db.load("matches")
+        matches[mid] = {"match_id": mid, "status": "in_progress", "created_at": 1.0}
+        await db.save("matches", matches)
+        GameService._pending_balls.append({"ball_id": "pending_live_1", "match_id": mid, "runs_scored": 6})
+
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            login_res = await ac.post("/api/auth/login", json={
+                "username": settings.ADMIN_USERNAME,
+                "password": settings.ADMIN_PASSWORD,
+            })
+            headers = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
+            detail = await ac.get(f"/api/matches/{mid}", headers=headers)
+            assert detail.status_code == 200
+            balls = detail.json()["ball_history"]
+            assert any(b.get("ball_id") == "pending_live_1" for b in balls)
+    finally:
+        GameService._pending_balls = [b for b in GameService._pending_balls if b.get("match_id") != mid]
+        matches = await db.load("matches")
+        matches.pop(mid, None)
+        await db.save("matches", matches)
+
+
+@pytest.mark.asyncio
+async def test_api_reads_and_archives_active_matches_split():
+    from bot.services.game_service import GameService
+    from database.json_manager import db
+    from game_engine.engine import GameEngine
+
+    mid = "api_active_split_test"
+    match = GameEngine.create_match(mid, 101, "Alpha", 202, "Bravo", group_chat_id=101)
+    transport = ASGITransport(app=app)
+    try:
+        await GameService.save_match(match, flush_disk=True)
+        active_disk = await db.load("active_matches")
+        matches_disk = await db.load("matches")
+        assert mid in active_disk
+        assert mid not in matches_disk
+
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            login_res = await ac.post("/api/auth/login", json={
+                "username": settings.ADMIN_USERNAME,
+                "password": settings.ADMIN_PASSWORD,
+            })
+            headers = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
+
+            list_res = await ac.get("/api/matches", headers=headers)
+            assert list_res.status_code == 200
+            assert any(m.get("match_id") == mid for m in list_res.json())
+
+            detail_res = await ac.get(f"/api/matches/{mid}", headers=headers)
+            assert detail_res.status_code == 200
+            assert detail_res.json()["match"]["match_id"] == mid
+
+            cancel_res = await ac.post(f"/api/matches/{mid}/cancel", headers=headers)
+            assert cancel_res.status_code == 200
+
+        assert mid not in await db.load("active_matches")
+        archived = (await db.load("matches")).get(mid)
+        assert archived and archived["status"] == "abandoned"
+    finally:
+        GameService.cleanup_match_cache(mid)
+        active_disk = await db.load("active_matches")
+        if mid in active_disk:
+            active_disk.pop(mid, None)
+            await db.save("active_matches", active_disk)
+        matches_disk = await db.load("matches")
+        if mid in matches_disk:
+            matches_disk.pop(mid, None)
+            await db.save("matches", matches_disk)

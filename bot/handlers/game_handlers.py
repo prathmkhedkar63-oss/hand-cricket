@@ -17,18 +17,9 @@ async def on_private_typed_input(message: Message, bot: Bot):
     if not GameService.active_matches:
         await GameService.recover_active_matches()
 
-    # Check if user is active bowler OR active DM batsman in a /challenge_bot match
-    bowl_match = None
-    dm_bat_match = None
-    for match in GameService.active_matches.values():
-        if match.status != MatchStatus.IN_PROGRESS:
-            continue
-        if match.current_bowler_id == user_id and match.pending_bowler_number is None:
-            bowl_match = match
-            break
-        if match.group_chat_id == user_id and match.current_batsman_id == user_id and match.pending_bowler_number is not None:
-            dm_bat_match = match
-            break
+    # Check if user is active bowler OR active DM batsman in a /challenge_bot match (O(1) index lookup)
+    bowl_match = GameService.get_active_bowler_match(user_id)
+    dm_bat_match = None if bowl_match else GameService.get_active_dm_batsman_match(user_id)
 
     target_match = bowl_match or dm_bat_match
     if not target_match:
@@ -77,35 +68,29 @@ async def on_group_typed_input(message: Message, bot: Bot):
     if not GameService.active_matches:
         await GameService.recover_active_matches()
 
-    # Find active match in this group where user is the active batsman waiting to play
-    target_match = None
-    for match in GameService.active_matches.values():
-        if (
-            match.status == MatchStatus.IN_PROGRESS
-            and match.group_chat_id == chat_id
-            and match.current_batsman_id == user_id
-            and match.pending_bowler_number is not None
-        ):
-            target_match = match
-            break
+    # Find active match in this group in O(1)
+    grp_match = GameService.get_active_match_for_group(chat_id)
+    target_match = (
+        grp_match
+        if (grp_match and grp_match.current_batsman_id == user_id and grp_match.pending_bowler_number is not None)
+        else None
+    )
 
     if not target_match:
         # Helpful nudge if the active bowler accidentally typed a number in the group instead of Bot DM
-        if raw.isdigit() and 0 <= int(raw) <= 6:
-            for match in GameService.active_matches.values():
-                if (
-                    match.status == MatchStatus.IN_PROGRESS
-                    and match.group_chat_id == chat_id
-                    and match.current_bowler_id == user_id
-                    and match.pending_bowler_number is None
-                ):
-                    from bot.keyboards.game_keyboards import get_go_to_dm_keyboard
-                    nudge = await message.reply(
-                        "🎯 You are bowling! Please type your number privately in Bot DM:",
-                        reply_markup=get_go_to_dm_keyboard(GameService._get_bot_username(bot))
-                    )
-                    GameService.track_transient(match.match_id, chat_id, nudge)
-                    break
+        if (
+            grp_match
+            and raw.isdigit()
+            and 0 <= int(raw) <= 6
+            and grp_match.current_bowler_id == user_id
+            and grp_match.pending_bowler_number is None
+        ):
+            from bot.keyboards.game_keyboards import get_go_to_dm_keyboard
+            nudge = await message.reply(
+                "🎯 You are bowling! Please type your number privately in Bot DM:",
+                reply_markup=get_go_to_dm_keyboard(GameService._get_bot_username(bot))
+            )
+            GameService.track_transient(grp_match.match_id, chat_id, nudge)
         return
 
     # Validate numeric input; silently ignore multi-word chat conversation while waiting

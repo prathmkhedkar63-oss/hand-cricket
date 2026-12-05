@@ -1186,3 +1186,178 @@ async def test_tie_timer_super_over_paused_recovery_and_html_escaping():
         for mid in (mid_paused, mid_tied, mid_solo):
             m_all.pop(mid, None)
         await db.save("matches", m_all)
+
+
+@pytest.mark.asyncio
+async def test_performance_negative_avatar_cache_and_render_cache_clearing():
+    from unittest.mock import AsyncMock, MagicMock
+    from bot.services.media_service import MediaService
+    from game_engine.scoreboard_image import (
+        ScoreboardImageGenerator,
+        _ball_sprite_patch,
+        _card_chrome_patch,
+        clear_render_caches,
+    )
+
+    uid = 99887766
+    MediaService._avatar_cache.pop(uid, None)
+    try:
+        mock_bot = AsyncMock()
+        mock_bot.get_user_profile_photos = AsyncMock(return_value=MagicMock(photos=[]))
+        assert await MediaService.get_user_avatar_bytes(mock_bot, uid) is None
+        assert await MediaService.get_user_avatar_bytes(mock_bot, uid) is None
+        # Second call hits negative cache instead of repeating Telegram HTTP lookup
+        mock_bot.get_user_profile_photos.assert_awaited_once()
+    finally:
+        MediaService._avatar_cache.pop(uid, None)
+
+    m = GameEngine.create_match("m_perf_cache", 1, "PerfBat", 2, "PerfBowl")
+    GameEngine.record_bowler_choice(m, 2, 4)
+    GameEngine.record_batsman_choice(m, 1, 6)
+    img_bytes = ScoreboardImageGenerator.render_over_card(m, m.first_innings)
+    assert img_bytes.startswith(b"\xff\xd8\xff")
+    assert _card_chrome_patch.cache_info().currsize >= 1
+    assert _ball_sprite_patch.cache_info().currsize >= 1
+    clear_render_caches()
+    assert _card_chrome_patch.cache_info().currsize == 0
+    assert _ball_sprite_patch.cache_info().currsize == 0
+
+
+@pytest.mark.asyncio
+async def test_o1_match_indexes_slab_cache_and_tournament_pruning(tmp_path):
+    from unittest.mock import patch
+    from bot.services.game_service import GameService
+    from database.json_manager import JSONDatabaseManager
+    from game_engine.scoreboard_image import ScoreboardImageGenerator, _card_slab_patch, clear_render_caches
+
+    # 1. O(1) active match indexes tolerate direct active_matches mutations and cache cleanly
+    m = GameEngine.create_match("m_idx_1", 111, "IdxBat", 222, "IdxBowl", group_chat_id=-1005151)
+    GameService.active_matches[m.match_id] = m
+    try:
+        assert GameService.get_active_match_for_group(-1005151) is m
+        assert GameService.get_active_bowler_match(222) is m
+        m.pending_bowler_number = 5
+        assert GameService.get_active_bowler_match(222) is None
+
+        m_dm = GameEngine.create_match("m_idx_dm", 333, "DmBat", -999999, "Bot", group_chat_id=333)
+        m_dm.pending_bowler_number = 2
+        GameService.active_matches[m_dm.match_id] = m_dm
+        try:
+            assert GameService.get_active_dm_batsman_match(333) is m_dm
+        finally:
+            GameService.cleanup_match_cache(m_dm.match_id)
+    finally:
+        GameService.cleanup_match_cache(m.match_id)
+
+    # 2. _card_slab_patch populates during render and clears cleanly
+    clear_render_caches()
+    ScoreboardImageGenerator.render_over_card(m, m.first_innings)
+    assert _card_slab_patch.cache_info().currsize >= 1
+    clear_render_caches()
+    assert _card_slab_patch.cache_info().currsize == 0
+
+    # 3. cleanup_match_db prunes excess completed tournaments along with orphan teams/participants
+    iso_db = JSONDatabaseManager(data_dir=tmp_path / "prune_t")
+    await iso_db.save("tournaments", {
+        "old_1": {"tournament_id": "old_1", "status": "completed", "completed_at": 10.0},
+        "old_2": {"tournament_id": "old_2", "status": "cancelled", "created_at": 20.0},
+        "keep_3": {"tournament_id": "keep_3", "status": "completed", "completed_at": 30.0},
+        "active_4": {"tournament_id": "active_4", "status": "active", "created_at": 40.0},
+    })
+    await iso_db.save("teams", {"old_1": {"Team A": []}, "keep_3": {"Team A": []}})
+    await iso_db.save("participants", [
+        {"tournament_id": "old_1", "user_id": 1},
+        {"tournament_id": "active_4", "user_id": 2},
+    ])
+    with patch("bot.services.game_service.db", iso_db):
+        await GameService.cleanup_match_db("none_match", max_completed_matches=20, max_completed_tournaments=1)
+    t_after = await iso_db.load("tournaments")
+    assert set(t_after.keys()) == {"keep_3", "active_4"}
+    assert "old_1" not in await iso_db.load("teams")
+    assert all(p["tournament_id"] != "old_1" for p in await iso_db.load("participants"))
+
+
+@pytest.mark.asyncio
+async def test_layout_base_caches_active_match_split_recent_history_and_dm_cache(tmp_path):
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from database.json_manager import JSONDatabaseManager
+    from bot.services.game_service import GameService
+    from bot.services.stats_service import StatsService
+    from bot.services.media_service import MediaService
+    from bot.handlers.player_handlers import _build_history_text
+    from game_engine.scoreboard_image import (
+        ScoreboardImageGenerator,
+        _over_layout_base,
+        _player_layout_base,
+        clear_render_caches,
+    )
+
+    # 1. Pre-baked over & player layout caches populate on render and clear cleanly
+    clear_render_caches()
+    m = GameEngine.create_match("m_layout_1", 111, "P1", 222, "P2", group_chat_id=-100991)
+    ScoreboardImageGenerator.render_over_card(m, m.first_innings)
+    ScoreboardImageGenerator.render_over_card(m, m.first_innings)
+    assert _over_layout_base.cache_info().currsize >= 1
+    assert _over_layout_base.cache_info().hits >= 1
+
+    sample_stats = {"total_runs": 620, "matches_won": 25, "elo": 1620, "matches_played": 30}
+    ScoreboardImageGenerator.render_player_card(111, "P1", sample_stats)
+    ScoreboardImageGenerator.render_player_card(111, "P1", sample_stats)
+    assert _player_layout_base.cache_info().currsize >= 1
+    assert _player_layout_base.cache_info().hits >= 1
+    clear_render_caches()
+    assert _over_layout_base.cache_info().currsize == 0
+    assert _player_layout_base.cache_info().currsize == 0
+
+    # 2. Active matches persist to "active_matches" and move to "matches" + O(1) recent_matches on finish
+    iso_db = JSONDatabaseManager(data_dir=tmp_path / "split_history")
+    with patch("bot.services.game_service.db", iso_db), \
+         patch("bot.services.stats_service.db", iso_db), \
+         patch("bot.handlers.player_handlers.db", iso_db), \
+         patch.object(StatsService, "schedule_leaderboard_refresh", lambda: None):
+        await GameService.save_match(m, flush_disk=True)
+        assert "m_layout_1" in await iso_db.load("active_matches")
+        assert "m_layout_1" not in await iso_db.load("matches")
+
+        m.status = MatchStatus.COMPLETED
+        m.winner_id = 111
+        m.winner_username = "P1"
+        m.result_text = "P1 won by 10 runs!"
+        await GameService.save_match(m, flush_disk=True)
+        await StatsService.update_match_stats(m)
+
+        assert "m_layout_1" not in await iso_db.load("active_matches")
+        assert "m_layout_1" in await iso_db.load("matches")
+        p1_stats = (await iso_db.load("statistics")).get("111", {})
+        assert len(p1_stats.get("recent_matches", [])) == 1
+
+        # Verify _build_history_text reads statistics.recent_matches directly without loading "matches"
+        orig_load = iso_db.load
+        loaded_tables = []
+
+        async def _spy_load(tbl, *a, **kw):
+            loaded_tables.append(tbl)
+            return await orig_load(tbl, *a, **kw)
+
+        with patch.object(iso_db, "load", side_effect=_spy_load):
+            hist = await _build_history_text(111)
+        assert "P1" in hist and "P1 won by 10 runs!" in hist
+        assert "matches" not in loaded_tables
+
+    # 3. DM verification cache skips redundant send_chat_action for same bot, isolates different bots
+    open_bot = MagicMock()
+    open_bot.send_chat_action = AsyncMock(return_value=True)
+    blocked_bot = MagicMock()
+    blocked_bot.send_chat_action = AsyncMock(side_effect=RuntimeError("Forbidden"))
+    MediaService.invalidate_dm_verified(open_bot, 555666)
+    try:
+        assert await MediaService.ensure_dm_open(open_bot, 555666) is True
+        assert await MediaService.ensure_dm_open(open_bot, 555666) is True
+        assert open_bot.send_chat_action.await_count == 1
+        assert await MediaService.ensure_dm_open(blocked_bot, 555666) is False
+        MediaService.invalidate_dm_verified(open_bot, 555666)
+        assert await MediaService.ensure_dm_open(open_bot, 555666) is True
+        assert open_bot.send_chat_action.await_count == 2
+    finally:
+        MediaService.invalidate_dm_verified(open_bot, 555666)
+        MediaService.invalidate_dm_verified(blocked_bot, 555666)

@@ -98,3 +98,24 @@ async def test_external_postgres_adapter(tmp_path):
 
         await mgr.close()
         fake_pool.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_database_noop_save_dedup_and_cold_eviction(tmp_path):
+    from unittest.mock import patch
+
+    mgr = JSONDatabaseManager(data_dir=tmp_path / "d2", backup_dir=tmp_path / "b2")
+    sample = {"1": {"username": "SpeedUser"}}
+    with patch.object(mgr, "save_sync", wraps=mgr.save_sync) as spy_save:
+        await mgr.save("users", sample)
+        await mgr.save("users", {"1": {"username": "SpeedUser"}})
+        assert spy_save.call_count == 1  # Identical serialized bytes skip duplicate atomic write/fsync
+
+        await mgr.save("users", {"1": {"username": "UpdatedUser"}})
+        assert spy_save.call_count == 2
+
+    await mgr.load("participants")
+    await mgr.load("teams")
+    assert "participants" in mgr._cache and "teams" in mgr._cache
+    assert mgr.evict_cold_caches() >= 2
+    assert "participants" not in mgr._cache and "teams" not in mgr._cache

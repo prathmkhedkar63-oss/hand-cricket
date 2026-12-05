@@ -4,6 +4,7 @@ from typing import Callable, Dict, Any, Awaitable, Optional, Tuple
 from aiogram import BaseMiddleware
 from aiogram.types import TelegramObject, User, Message, CallbackQuery
 from bot.services.stats_service import StatsService
+from bot.services.media_service import reply_command
 from config.settings import settings
 from database.json_manager import db
 
@@ -65,9 +66,22 @@ class AuthMiddleware(BaseMiddleware):
     """
     _known_groups: set = set()
     _groups_hydrated: bool = False
-    _seen_users: "OrderedDict[int, Tuple[float, str]]" = OrderedDict()
+    _groups_db_id: int = 0
+    _seen_users: "OrderedDict[int, Tuple[float, Tuple[str, str]]]" = OrderedDict()
+    _seen_user_records: Dict[int, Dict[str, Any]] = {}
+    _users_ver: Tuple[int, int] = (-1, -1)
+    _settings_ver: Tuple[int, int] = (-1, -1)
+    _bot_enabled_cached: bool = True
     MAX_SEEN_USERS: int = 320
     SEEN_USER_TTL: float = 900.0
+
+    @classmethod
+    def prune_expired(cls, now: Optional[float] = None) -> None:
+        ts_now = now if now is not None else time.time()
+        expired = [uid for uid, (ts, _) in cls._seen_users.items() if ts_now - ts > cls.SEEN_USER_TTL]
+        for uid in expired:
+            cls._seen_users.pop(uid, None)
+            cls._seen_user_records.pop(uid, None)
 
     async def __call__(
         self,
@@ -76,16 +90,23 @@ class AuthMiddleware(BaseMiddleware):
         data: Dict[str, Any]
     ) -> Any:
         sys_settings = None
+        ver_fn = getattr(db, "table_version", None)
+        cache_map = getattr(db, "_cache", None)
+        has_ver = callable(ver_fn) and isinstance(cache_map, dict)
+        cur_db_id = id(db)
+
         # Auto-track group chat IDs in settings.known_groups (writes once per new group)
         chat = getattr(event, "chat", None) or getattr(getattr(event, "message", None), "chat", None)
         chat_id = getattr(chat, "id", None)
         if chat and isinstance(chat_id, int) and chat_id < 0:
-            if not AuthMiddleware._groups_hydrated:
+            if not AuthMiddleware._groups_hydrated or AuthMiddleware._groups_db_id != cur_db_id:
                 sys_settings = await db.load("settings")
+                AuthMiddleware._known_groups.clear()
                 AuthMiddleware._known_groups.update(
                     g for g in sys_settings.get("known_groups", []) if isinstance(g, int) and g < 0
                 )
                 AuthMiddleware._groups_hydrated = True
+                AuthMiddleware._groups_db_id = cur_db_id
             if chat.id not in AuthMiddleware._known_groups:
                 AuthMiddleware._known_groups.add(chat.id)
                 if sys_settings is None:
@@ -101,12 +122,19 @@ class AuthMiddleware(BaseMiddleware):
             if not isinstance(full_or_first, str) or not full_or_first.strip():
                 full_or_first = user.first_name if isinstance(getattr(user, "first_name", None), str) else ""
             now = time.time()
-            seen_key = f"{user.username or ''}|{full_or_first}"
+            seen_key = (user.username or "", full_or_first)
             cached_seen = AuthMiddleware._seen_users.get(user.id)
+            u_ver_key = (cur_db_id, ver_fn("users")) if (has_ver and "users" in cache_map) else None
             user_info = None
             if cached_seen and (now - cached_seen[0]) < AuthMiddleware.SEEN_USER_TTL and cached_seen[1] == seen_key:
-                users_map = await db.load("users")
-                user_info = users_map.get(str(user.id))
+                if u_ver_key is not None and u_ver_key == AuthMiddleware._users_ver:
+                    user_info = AuthMiddleware._seen_user_records.get(user.id)
+                if user_info is None:
+                    users_map = await db.load("users")
+                    user_info = users_map.get(str(user.id))
+                    if user_info is not None and has_ver and "users" in cache_map:
+                        AuthMiddleware._users_ver = (cur_db_id, ver_fn("users"))
+                        AuthMiddleware._seen_user_records[user.id] = user_info
                 if user_info is not None:
                     AuthMiddleware._seen_users.move_to_end(user.id)
 
@@ -117,20 +145,53 @@ class AuthMiddleware(BaseMiddleware):
                     first_name=full_or_first
                 )
                 AuthMiddleware._seen_users[user.id] = (now, seen_key)
+                AuthMiddleware._seen_user_records[user.id] = user_info
+                if has_ver and "users" in cache_map:
+                    AuthMiddleware._users_ver = (cur_db_id, ver_fn("users"))
                 AuthMiddleware._seen_users.move_to_end(user.id)
                 while len(AuthMiddleware._seen_users) > AuthMiddleware.MAX_SEEN_USERS:
-                    AuthMiddleware._seen_users.popitem(last=False)
+                    old_uid, _ = AuthMiddleware._seen_users.popitem(last=False)
+                    AuthMiddleware._seen_user_records.pop(old_uid, None)
             if user_info.get("is_banned"):
                 if isinstance(event, CallbackQuery):
                     await event.answer("🚫 Your account has been banned from this bot.", show_alert=True)
                 elif isinstance(event, Message):
-                    await event.answer("🚫 Your account has been banned from this bot.")
+                    await reply_command(event, "🚫 Your account has been banned from this bot.")
                 return
 
-            # Enforce bot_enabled state (only the Bot Owner can bypass to run /start_bot)
-            if sys_settings is None:
+            if isinstance(event, Message):
+                if getattr(chat, "type", None) == "private":
+                    from bot.services.media_service import MediaService
+
+                    MediaService.mark_dm_verified(data.get("bot"), user.id)
+                raw_txt = getattr(event, "text", None)
+                if isinstance(raw_txt, str):
+                    stripped = raw_txt.strip()
+                    if stripped.startswith("/"):
+                        cmd_tok = stripped.split(maxsplit=1)[0].split("@", 1)[0].lower()
+                        if cmd_tok != "/health":
+                            from bot.handlers.admin_handlers import has_active_health_monitor, stop_health_monitor
+
+                            if has_active_health_monitor(user.id):
+                                await stop_health_monitor(user.id)
+
+            # Enforce bot_enabled state (version-guarded RAM fast path; invalidates immediately on settings save)
+            s_ver_key = (cur_db_id, ver_fn("settings")) if (has_ver and "settings" in cache_map) else None
+            if sys_settings is not None:
+                bot_enabled = bool(sys_settings.get("bot_enabled", True))
+                if s_ver_key is not None:
+                    AuthMiddleware._settings_ver = s_ver_key
+                    AuthMiddleware._bot_enabled_cached = bot_enabled
+            elif s_ver_key is not None and s_ver_key == AuthMiddleware._settings_ver:
+                bot_enabled = AuthMiddleware._bot_enabled_cached
+            else:
                 sys_settings = await db.load("settings")
-            if not sys_settings.get("bot_enabled", True):
+                bot_enabled = bool(sys_settings.get("bot_enabled", True))
+                if has_ver and "settings" in cache_map:
+                    AuthMiddleware._settings_ver = (cur_db_id, ver_fn("settings"))
+                    AuthMiddleware._bot_enabled_cached = bot_enabled
+
+            if not bot_enabled:
                 if not is_super_admin(user.id, user.username):
                     if isinstance(event, CallbackQuery):
                         await event.answer("🛑 The bot is currently stopped by an administrator.", show_alert=True)
@@ -138,7 +199,7 @@ class AuthMiddleware(BaseMiddleware):
                         is_dm = getattr(event.chat, "type", None) == "private"
                         is_cmd = bool(event.text and event.text.strip().startswith("/"))
                         if is_dm or is_cmd:
-                            await event.answer("🛑 The bot is currently stopped by an administrator.")
+                            await reply_command(event, "🛑 The bot is currently stopped by an administrator.")
                     return
 
             data["user_info"] = user_info

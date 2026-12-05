@@ -4,7 +4,7 @@ import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
 from game_engine.models import InningsState, MatchState
 
@@ -19,9 +19,9 @@ def _clean_pillow_text(text: str) -> str:
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
-@lru_cache(maxsize=24)
-def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
-    """Load custom bundled TTF (assets/fonts) or crisp TrueType system font."""
+@lru_cache(maxsize=2)
+def _load_base_font(bold: bool = False) -> Optional[ImageFont.ImageFont]:
+    """Resolves & opens the TrueType font face once so size variants avoid directory walks."""
     custom = (
         [_FONTS_DIR / "bold.ttf", _FONTS_DIR / "Display-Bold.ttf"]
         if bold
@@ -34,9 +34,21 @@ def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     )
     for path in candidates:
         try:
-            return ImageFont.truetype(path, size)
+            return ImageFont.truetype(path, 16)
         except Exception:
             continue
+    return None
+
+
+@lru_cache(maxsize=24)
+def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
+    """Returns a cached TrueType font variant without repeated OS font directory scans."""
+    base = _load_base_font(bold)
+    if base is not None and hasattr(base, "font_variant"):
+        try:
+            return base.font_variant(size=size)
+        except Exception:
+            pass
     try:
         return ImageFont.load_default(size=size)
     except TypeError:
@@ -162,7 +174,8 @@ def _to_jpeg_bytes(img: Image.Image, quality: int = 88, max_kb: int = 165) -> by
                 rgb.save(buf2, format="JPEG", quality=82, subsampling=1, optimize=(max_kb < 80))
                 data = buf2.getvalue()
         if len(data) > limit:
-            for q in (74, 68, 62):
+            qualities = (78, 66) if max_kb >= 80 else (74, 68, 62)
+            for q in qualities:
                 with io.BytesIO() as buf3:
                     rgb.save(buf3, format="JPEG", quality=q, subsampling=2, optimize=True)
                     data = buf3.getvalue()
@@ -274,11 +287,77 @@ def _card_shadow_patch(bw: int, bh: int, squircle_r: int, pad: int, dy: int) -> 
         tiny_sh.close()
 
 
+@lru_cache(maxsize=12)
+def _card_chrome_patch(
+    bw: int,
+    bh: int,
+    squircle_r: int,
+    outline: Tuple[int, int, int],
+    bw_stroke: int,
+    s_q: int,
+) -> Image.Image:
+    """Renders & caches the 3D Liquid Glass dome sheen + Fresnel optical borders."""
+    s = s_q / 100.0
+    sheen_h = min(max(2, bh - 3), max(8, int(bh * 0.56) - 2))
+    sheen_w = max(2, bw - 9)
+    clipped_sheen = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+    ramp = _sheen_ramp_strip().resize((sheen_w, sheen_h), Image.Resampling.BILINEAR)
+    try:
+        mask_crop = _card_box_mask(bw, bh, squircle_r, inset=1).crop((4, 2, 4 + sheen_w, 2 + sheen_h))
+        try:
+            ramp_a = ramp.getchannel("A")
+            clipped_a = ImageChops.darker(ramp_a, mask_crop)
+            ramp_a.close()
+            ramp.putalpha(clipped_a)
+            clipped_a.close()
+        finally:
+            mask_crop.close()
+        clipped_sheen.paste(ramp, (4, 2))
+    finally:
+        ramp.close()
+
+    cd = ImageDraw.Draw(clipped_sheen)
+    tint_edge = (min(255, (outline[0] + 255) // 2), min(255, (outline[1] + 255) // 2), min(255, (outline[2] + 255) // 2))
+    cd.rounded_rectangle([0, 0, bw - 1, bh - 1], radius=squircle_r, outline=(*tint_edge, 108), width=bw_stroke)
+    cd.rounded_rectangle([1, 1, bw - 2, bh - 2], radius=max(3, squircle_r - 1), outline=(255, 255, 255, 86), width=max(1, round(s * 0.8)))
+    arc_x1 = min(bw // 5, squircle_r + 2)
+    arc_x2 = max(arc_x1 + 10, bw - arc_x1)
+    cd.line([(arc_x1, round(s)), (arc_x2, round(s))], fill=(255, 255, 255, 205), width=max(1, round(1.2 * s)))
+    cd.line([(arc_x1 + 8, bh - max(2, round(1.5 * s))), (arc_x2 - 8, bh - max(2, round(1.5 * s)))], fill=(255, 255, 255, 52), width=1)
+    return clipped_sheen
+
+
+@lru_cache(maxsize=12)
+def _card_slab_patch(
+    bw: int,
+    bh: int,
+    squircle_r: int,
+    outline: Tuple[int, int, int],
+    lip: int,
+    line_w: int,
+) -> Image.Image:
+    """Renders & caches the 3D lower glass slab thickness lip for card boxes."""
+    slab = Image.new("RGBA", (bw, bh + lip), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(slab)
+    slab_col = (max(4, outline[0] // 4), max(6, outline[1] // 4), max(14, outline[2] // 3), 108)
+    sd.rounded_rectangle([1, lip, bw - 2, bh + lip - 1], radius=squircle_r, fill=slab_col, outline=(*outline, 78), width=line_w)
+    return slab
+
+
 def clear_render_caches() -> None:
-    """Frees cached PIL backdrop surfaces, masks, and shadow buffers on idle cleanup."""
+    """Frees cached PIL backdrop surfaces, masks, shadow, slab, layout, and sprite buffers on idle cleanup."""
     _cached_bg_surface.cache_clear()
     _card_box_mask.cache_clear()
     _card_shadow_patch.cache_clear()
+    _card_chrome_patch.cache_clear()
+    _card_slab_patch.cache_clear()
+    _trophy_icon_patch.cache_clear()
+    _ball_sprite_patch.cache_clear()
+    _coin_icon_patch.cache_clear()
+    _ai_crest_patch.cache_clear()
+    _wickets_icon_patch.cache_clear()
+    _over_layout_base.cache_clear()
+    _player_layout_base.cache_clear()
 
 
 def _apply_frosted_glass_backdrop(
@@ -300,22 +379,31 @@ def _apply_frosted_glass_backdrop(
     try:
         cw, ch = crop.size
         tw, th = max(6, cw // 3), max(6, ch // 3)
-        tiny = crop.resize((tw, th), Image.Resampling.BILINEAR)
+        crop_rgb = crop.convert("RGB")
+        try:
+            tiny = crop_rgb.resize((tw, th), Image.Resampling.BILINEAR)
+        finally:
+            crop_rgb.close()
         try:
             blurred = tiny.filter(ImageFilter.GaussianBlur(radius=3))
             vibrant = ImageEnhance.Color(blurred).enhance(1.18)
             blurred.close()
             lifted = ImageEnhance.Brightness(vibrant).enhance(1.24)
             vibrant.close()
-            scrim_sm = Image.new("RGBA", (tw, th), (*tint_rgb, min(72, glass_alpha)))
-            mist_sm = Image.new("RGBA", (tw, th), (255, 255, 255, 10))
+
+            # Pre-blend uniform scrim + mist (white, a=10) analytically into a single RGB blend
+            a1 = min(72, glass_alpha) / 255.0
+            a2 = 10.0 / 255.0
+            k1 = a1 * (1.0 - a2)
+            a_out = a2 + k1
+            r_o = round((255.0 * a2 + tint_rgb[0] * k1) / a_out)
+            g_o = round((255.0 * a2 + tint_rgb[1] * k1) / a_out)
+            b_o = round((255.0 * a2 + tint_rgb[2] * k1) / a_out)
+            overlay_sm = Image.new("RGB", (tw, th), (r_o, g_o, b_o))
             try:
-                comp_sm = Image.alpha_composite(lifted, scrim_sm)
-                final_sm = Image.alpha_composite(comp_sm, mist_sm)
-                comp_sm.close()
+                final_sm = Image.blend(lifted, overlay_sm, a_out)
             finally:
-                scrim_sm.close()
-                mist_sm.close()
+                overlay_sm.close()
                 lifted.close()
             final_glass = final_sm.resize((cw, ch), Image.Resampling.BILINEAR)
             final_sm.close()
@@ -354,44 +442,56 @@ def _draw_card_box(
 
     # Physical 3D lower glass slab thickness lip (gives elevated depth below card)
     lip = max(2, round(3.5 * s))
-    slab = Image.new("RGBA", (bw, bh + lip), (0, 0, 0, 0))
-    try:
-        sd = ImageDraw.Draw(slab)
-        slab_col = (max(4, outline[0] // 4), max(6, outline[1] // 4), max(14, outline[2] // 3), 108)
-        sd.rounded_rectangle([1, lip, bw - 2, bh + lip - 1], radius=squircle_r, fill=slab_col, outline=(*outline, 78), width=max(1, round(s)))
-        base_img.alpha_composite(slab, dest=(max(0, x1), max(0, y1)))
-    finally:
-        slab.close()
+    lip_line_w = max(1, round(s))
+    if bw * bh <= 400_000:
+        base_img.alpha_composite(_card_slab_patch(bw, bh, squircle_r, outline, lip, lip_line_w), dest=(max(0, x1), max(0, y1)))
+    else:
+        slab = Image.new("RGBA", (bw, bh + lip), (0, 0, 0, 0))
+        try:
+            sd = ImageDraw.Draw(slab)
+            slab_col = (max(4, outline[0] // 4), max(6, outline[1] // 4), max(14, outline[2] // 3), 108)
+            sd.rounded_rectangle([1, lip, bw - 2, bh + lip - 1], radius=squircle_r, fill=slab_col, outline=(*outline, 78), width=lip_line_w)
+            base_img.alpha_composite(slab, dest=(max(0, x1), max(0, y1)))
+        finally:
+            slab.close()
 
     _apply_frosted_glass_backdrop(base_img, x1, y1, bw, bh, squircle_r, fill, glass_alpha)
 
-    # Smooth exponential liquid top dome sheen + optical white-glass Fresnel rim
-    sheen_h = min(max(2, bh - 3), max(8, int(bh * 0.56) - 2))
-    sheen_w = max(2, bw - 9)
-    clipped_sheen = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
-    try:
-        ramp = _sheen_ramp_strip().resize((sheen_w, sheen_h), Image.Resampling.BILINEAR)
-        raw_sheen = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+    bw_stroke = max(1, round(width * s * 0.8))
+    s_q = round(s * 100)
+    if bw * bh <= 400_000:
+        chrome = _card_chrome_patch(bw, bh, squircle_r, outline, bw_stroke, s_q)
+        base_img.alpha_composite(chrome, dest=(max(0, x1), max(0, y1)))
+    else:
+        sheen_h = min(max(2, bh - 3), max(8, int(bh * 0.56) - 2))
+        sheen_w = max(2, bw - 9)
+        clipped_sheen = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
         try:
-            raw_sheen.paste(ramp, (4, 2))
-            clipped_sheen.paste(raw_sheen, (0, 0), _card_box_mask(bw, bh, squircle_r, inset=1))
+            ramp = _sheen_ramp_strip().resize((sheen_w, sheen_h), Image.Resampling.BILINEAR)
+            try:
+                mask_crop = _card_box_mask(bw, bh, squircle_r, inset=1).crop((4, 2, 4 + sheen_w, 2 + sheen_h))
+                try:
+                    ramp_a = ramp.getchannel("A")
+                    clipped_a = ImageChops.darker(ramp_a, mask_crop)
+                    ramp_a.close()
+                    ramp.putalpha(clipped_a)
+                    clipped_a.close()
+                finally:
+                    mask_crop.close()
+                clipped_sheen.paste(ramp, (4, 2))
+            finally:
+                ramp.close()
+            cd = ImageDraw.Draw(clipped_sheen)
+            tint_edge = (min(255, (outline[0] + 255) // 2), min(255, (outline[1] + 255) // 2), min(255, (outline[2] + 255) // 2))
+            cd.rounded_rectangle([0, 0, bw - 1, bh - 1], radius=squircle_r, outline=(*tint_edge, 108), width=bw_stroke)
+            cd.rounded_rectangle([1, 1, bw - 2, bh - 2], radius=max(3, squircle_r - 1), outline=(255, 255, 255, 86), width=max(1, round(s * 0.8)))
+            arc_x1 = min(bw // 5, squircle_r + 2)
+            arc_x2 = max(arc_x1 + 10, bw - arc_x1)
+            cd.line([(arc_x1, round(s)), (arc_x2, round(s))], fill=(255, 255, 255, 205), width=max(1, round(1.2 * s)))
+            cd.line([(arc_x1 + 8, bh - max(2, round(1.5 * s))), (arc_x2 - 8, bh - max(2, round(1.5 * s)))], fill=(255, 255, 255, 52), width=1)
+            base_img.alpha_composite(clipped_sheen, dest=(max(0, x1), max(0, y1)))
         finally:
-            ramp.close()
-            raw_sheen.close()
-
-        cd = ImageDraw.Draw(clipped_sheen)
-        tint_edge = (min(255, (outline[0] + 255) // 2), min(255, (outline[1] + 255) // 2), min(255, (outline[2] + 255) // 2))
-        bw_stroke = max(1, round(width * s * 0.8))
-        cd.rounded_rectangle([0, 0, bw - 1, bh - 1], radius=squircle_r, outline=(*tint_edge, 108), width=bw_stroke)
-        cd.rounded_rectangle([1, 1, bw - 2, bh - 2], radius=max(3, squircle_r - 1), outline=(255, 255, 255, 86), width=max(1, round(s * 0.8)))
-        # Bright top specular refraction gleam + subtle bottom inner caustic bounce
-        arc_x1 = min(bw // 5, squircle_r + 2)
-        arc_x2 = max(arc_x1 + 10, bw - arc_x1)
-        cd.line([(arc_x1, round(s)), (arc_x2, round(s))], fill=(255, 255, 255, 205), width=max(1, round(1.2 * s)))
-        cd.line([(arc_x1 + 8, bh - max(2, round(1.5 * s))), (arc_x2 - 8, bh - max(2, round(1.5 * s)))], fill=(255, 255, 255, 52), width=1)
-        base_img.alpha_composite(clipped_sheen, dest=(max(0, x1), max(0, y1)))
-    finally:
-        clipped_sheen.close()
+            clipped_sheen.close()
 
 
 def _init_canvas(W: int, H: int, theme: str, scale: float) -> Tuple[Image.Image, _ScaledDraw]:
@@ -501,11 +601,8 @@ def _draw_star(draw: ImageDraw.ImageDraw, cx: int, cy: int, r: int, fill: Tuple[
     draw.polygon(pts, fill=fill)
 
 
-def _draw_trophy_icon(base_img: Image.Image, cx: int, cy: int, scale_px: int = 28, color: Tuple[int, int, int] = (250, 204, 21)):
-    """Draws a HiDPI 3D metallic championship trophy emblem with shadow & specular shine."""
-    ui_s = base_img.info.get("ui_scale", 1.0)
-    cx_p, cy_p = round(cx * ui_s), round(cy * ui_s)
-    phys_px = max(12, round(scale_px * ui_s))
+@lru_cache(maxsize=6)
+def _trophy_icon_patch(phys_px: int, color: Tuple[int, int, int]) -> Image.Image:
     s = 2
     box = phys_px * 2 * s
     patch = Image.new("RGBA", (box, box), (0, 0, 0, 0))
@@ -523,13 +620,17 @@ def _draw_trophy_icon(base_img: Image.Image, cx: int, cy: int, scale_px: int = 2
         d.line([(m - r, m - r), (m + r, m - r)], fill=(255, 250, 200, 245), width=2 * s)
         d.rectangle([m - 3 * s, m + r - 2 * s, m + 3 * s, m + r + 10 * s], fill=(*color, 250))
         d.rounded_rectangle([m - 12 * s, m + r + 9 * s, m + 12 * s, m + r + 15 * s], radius=3 * s, fill=(*color, 250))
-        down = patch.resize((phys_px * 2, phys_px * 2), Image.Resampling.LANCZOS)
-        try:
-            base_img.alpha_composite(down, dest=(cx_p - phys_px, cy_p - phys_px))
-        finally:
-            down.close()
+        return patch.resize((phys_px * 2, phys_px * 2), Image.Resampling.LANCZOS)
     finally:
         patch.close()
+
+
+def _draw_trophy_icon(base_img: Image.Image, cx: int, cy: int, scale_px: int = 28, color: Tuple[int, int, int] = (250, 204, 21)):
+    """Draws a HiDPI 3D metallic championship trophy emblem with shadow & specular shine."""
+    ui_s = base_img.info.get("ui_scale", 1.0)
+    cx_p, cy_p = round(cx * ui_s), round(cy * ui_s)
+    phys_px = max(12, round(scale_px * ui_s))
+    base_img.alpha_composite(_trophy_icon_patch(phys_px, color), dest=(cx_p - phys_px, cy_p - phys_px))
 
 
 def _draw_header(
@@ -555,6 +656,18 @@ def _draw_header(
     _draw_text(draw, (text_x, 24), left_title, font=f_brand, fill=(255, 255, 255))
     if right_badge:
         _draw_badge_pill(draw, width - 32, 33, right_badge, fill=(44, 56, 86), text_fill=(245, 250, 255), font_size=12, anchor="ra")
+
+
+@lru_cache(maxsize=12)
+def _avatar_circle_mask(d: int) -> Image.Image:
+    """Cached 4x supersampled circular alpha mask for razor-smooth avatar edges."""
+    ss_d = max(16, d * 4)
+    hi = Image.new("L", (ss_d, ss_d), 0)
+    try:
+        ImageDraw.Draw(hi).ellipse([2, 2, ss_d - 3, ss_d - 3], fill=255)
+        return hi.resize((d, d), Image.Resampling.LANCZOS)
+    finally:
+        hi.close()
 
 
 def _draw_avatar_circle(
@@ -585,7 +698,8 @@ def _draw_avatar_circle(
         sh_off = round(3 * ui_s * ss)
         pdraw.ellipse([mid - outer_r - 2, mid - outer_r + sh_off, mid + outer_r + 2, mid + outer_r + sh_off], fill=(2, 5, 14, 155))
         pdraw.ellipse([mid - glow_r, mid - glow_r, mid + glow_r, mid + glow_r], fill=(*ring_color, 72))
-        pdraw.ellipse([mid - outer_r, mid - outer_r, mid + outer_r, mid + outer_r], fill=(*ring_color, 255), outline=(255, 255, 255, 165), width=2)
+        pdraw.ellipse([mid - outer_r, mid - outer_r, mid + outer_r, mid + outer_r], fill=(*ring_color, 255), outline=(255, 255, 255, 175), width=2)
+        pdraw.ellipse([mid - inner_r - 2, mid - inner_r - 2, mid + inner_r + 2, mid + inner_r + 2], fill=(10, 14, 28, 255))
 
         pasted = False
         if avatar_bytes:
@@ -593,13 +707,10 @@ def _draw_avatar_circle(
                 d = inner_r * 2
                 with Image.open(io.BytesIO(avatar_bytes)) as src:
                     av = src.convert("RGBA").resize((d, d), Image.Resampling.LANCZOS)
-                    mask = Image.new("L", (d, d), 0)
                     try:
-                        ImageDraw.Draw(mask).ellipse([0, 0, d - 1, d - 1], fill=255)
-                        patch.paste(av, (mid - inner_r, mid - inner_r), mask)
+                        patch.paste(av, (mid - inner_r, mid - inner_r), _avatar_circle_mask(d))
                         pasted = True
                     finally:
-                        mask.close()
                         av.close()
             except Exception:
                 pass
@@ -614,7 +725,10 @@ def _draw_avatar_circle(
             f_init = _load_font(max(24, int(inner_r * 0.92)), bold=True)
             _draw_text(pdraw, (mid, mid), initial, font=f_init, fill=(255, 232, 135), anchor="mm")
 
-        pdraw.arc([mid - inner_r + 2, mid - inner_r + 2, mid + inner_r - 2, mid + inner_r - 2], 205, 335, fill=(224, 236, 255, 240), width=max(2, round(1.5 * ui_s)))
+        # Clean inner glass bezel over the crop seam eliminates subpixel aliasing
+        seam_w = max(2, round(1.8 * ui_s))
+        pdraw.ellipse([mid - inner_r - 1, mid - inner_r - 1, mid + inner_r + 1, mid + inner_r + 1], outline=(12, 18, 34, 210), width=seam_w)
+        pdraw.arc([mid - inner_r + 2, mid - inner_r + 2, mid + inner_r - 2, mid + inner_r - 2], 205, 335, fill=(224, 238, 255, 235), width=max(2, round(1.5 * ui_s)))
 
         down = patch.resize((patch_r * 2, patch_r * 2), Image.Resampling.LANCZOS)
         try:
@@ -638,40 +752,49 @@ def _pill_color(token: str) -> Tuple[Tuple[int, int, int], Tuple[int, int, int]]
     return (44, 120, 225), (255, 255, 255)
 
 
+@lru_cache(maxsize=10)
+def _ball_sprite_patch(tok: str, ui_s_q: int) -> Image.Image:
+    """Caches 2x supersampled downscaled 3D glass ball spheres across tokens (0-6, W)."""
+    ui_s = ui_s_q / 100.0
+    cell = max(16, round(54 * ui_s))
+    if cell % 2:
+        cell += 1
+    ss = 2
+    hi = Image.new("RGBA", (cell * ss, cell * ss), (0, 0, 0, 0))
+    try:
+        hdraw = ImageDraw.Draw(hi)
+        f_ball = _load_font(max(20, round(21 * ui_s * ss)), bold=True)
+        r2 = round(20 * ui_s * ss)
+        c2 = cell
+        bg, fg = _pill_color(tok)
+        sh_y = round(4 * ui_s * ss)
+        hdraw.ellipse([c2 - r2 - 4, c2 - r2 + sh_y, c2 + r2 + 4, c2 + r2 + sh_y + 4], fill=(2, 5, 14, 175))
+        hdraw.ellipse([c2 - r2, c2 - r2, c2 + r2, c2 + r2], fill=(*bg, 245), outline=(255, 255, 255, 165), width=max(2, round(2 * ui_s)))
+        hdraw.pieslice([c2 - r2 + 2, c2 - r2 // 3, c2 + r2 - 2, c2 + r2 - 2], 15, 165, fill=(*_tint_rgb(bg, -0.32), 245))
+        hdraw.pieslice([c2 - r2 + 5, c2 - r2 + 4, c2 + r2 - 5, c2 + 2], 190, 350, fill=(*_tint_rgb(bg, 0.28), 245))
+        gx1, gy1 = c2 - r2 + round(r2 * 0.42), c2 - r2 + round(r2 * 0.24)
+        hdraw.ellipse([gx1, gy1, gx1 + round(r2 * 0.55), gy1 + round(r2 * 0.28)], fill=(*_tint_rgb(bg, 0.62), 252))
+        _draw_text(hdraw, (c2, c2), tok, font=f_ball, fill=fg, anchor="mm", shadow=(max(fg) > 120))
+        return hi.resize((cell, cell), Image.Resampling.LANCZOS)
+    finally:
+        hi.close()
+
+
 def _draw_ball_strip(base_img: Image.Image, start_x: int, cy: int, tokens: List[str]):
     """Draws 6 sculpted 3D glossy glass ball spheres with specular highlight hotspots."""
     if not tokens:
         return
     tokens = tokens[-6:]
     ui_s = base_img.info.get("ui_scale", 1.0)
+    ui_s_q = round(ui_s * 100)
     step = 54
-    strip_w = round((max(60, len(tokens) * step + 14)) * ui_s)
-    strip_h = round(56 * ui_s)
-    ss = 2
-    hi = Image.new("RGBA", (strip_w * ss, strip_h * ss), (0, 0, 0, 0))
-    try:
-        hdraw = ImageDraw.Draw(hi)
-        f_ball = _load_font(max(20, round(21 * ui_s * ss)), bold=True)
-        r2 = round(20 * ui_s * ss)
-        cy2 = (strip_h // 2) * ss
-        for idx, tok in enumerate(tokens):
-            cx = round((27 + idx * step) * ui_s * ss)
-            bg, fg = _pill_color(tok)
-            sh_y = round(4 * ui_s * ss)
-            hdraw.ellipse([cx - r2 - 4, cy2 - r2 + sh_y, cx + r2 + 4, cy2 + r2 + sh_y + 4], fill=(2, 5, 14, 175))
-            hdraw.ellipse([cx - r2, cy2 - r2, cx + r2, cy2 + r2], fill=(*bg, 245), outline=(255, 255, 255, 165), width=max(2, round(2 * ui_s)))
-            hdraw.pieslice([cx - r2 + 2, cy2 - r2 // 3, cx + r2 - 2, cy2 + r2 - 2], 15, 165, fill=(*_tint_rgb(bg, -0.32), 245))
-            hdraw.pieslice([cx - r2 + 5, cy2 - r2 + 4, cx + r2 - 5, cy2 + 2], 190, 350, fill=(*_tint_rgb(bg, 0.28), 245))
-            gx1, gy1 = cx - r2 + round(r2 * 0.42), cy2 - r2 + round(r2 * 0.24)
-            hdraw.ellipse([gx1, gy1, gx1 + round(r2 * 0.55), gy1 + round(r2 * 0.28)], fill=(*_tint_rgb(bg, 0.62), 252))
-            _draw_text(hdraw, (cx, cy2), str(tok).upper(), font=f_ball, fill=fg, anchor="mm", shadow=(max(fg) > 120))
-        down = hi.resize((strip_w, strip_h), Image.Resampling.LANCZOS)
-        try:
-            base_img.alpha_composite(down, dest=(round((start_x - 27) * ui_s), round(cy * ui_s) - strip_h // 2))
-        finally:
-            down.close()
-    finally:
-        hi.close()
+    cy_p = round(cy * ui_s)
+    for idx, raw_tok in enumerate(tokens):
+        sprite = _ball_sprite_patch(str(raw_tok).upper(), ui_s_q)
+        half = sprite.width // 2
+        dx = max(0, round((start_x + idx * step) * ui_s) - half)
+        dy = max(0, cy_p - half)
+        base_img.alpha_composite(sprite, dest=(dx, dy))
 
 
 def _innings_over_points(inn: Optional[InningsState]) -> Tuple[List[int], List[int]]:
@@ -760,10 +883,9 @@ def _draw_worm_chart(
         hi.close()
 
 
-def _draw_3d_coin(base_img: Image.Image, center_x: int, top_y: int, outcome: str) -> None:
-    """Draws a crisp HiDPI 3D metallic gold coin with outer halo, milled edge & dome highlight."""
-    ui_s = base_img.info.get("ui_scale", 1.0)
-    phys_sz = round(110 * ui_s)
+@lru_cache(maxsize=4)
+def _coin_icon_patch(phys_sz: int, label: str, ui_s_q: int) -> Image.Image:
+    ui_s = ui_s_q / 100.0
     box = phys_sz * 2
     patch = Image.new("RGBA", (box, box), (0, 0, 0, 0))
     try:
@@ -777,21 +899,23 @@ def _draw_3d_coin(base_img: Image.Image, center_x: int, top_y: int, outcome: str
         cd.ellipse([m - r_coin, m - r_coin, m + r_coin, m + r_coin], fill=(242, 180, 36, 255), outline=(255, 244, 175, 255), width=max(4, round(4 * ui_s)))
         cd.pieslice([m - r_coin + 6, m - r_coin + 6, m + r_coin - 6, m + 12], 185, 355, fill=(*_tint_rgb((242, 180, 36), 0.36), 255))
         cd.ellipse([m - r_inner, m - r_inner, m + r_inner, m + r_inner], outline=(165, 110, 15, 255), width=max(3, round(3 * ui_s)))
-        _draw_text(cd, (m, m), outcome.upper()[:5], font=_load_font(max(24, round(22 * ui_s * 2)), bold=True), fill=(15, 20, 35), anchor="mm", shadow=False)
-        coin_down = patch.resize((phys_sz, phys_sz), Image.Resampling.LANCZOS)
-        try:
-            base_img.alpha_composite(coin_down, dest=(round(center_x * ui_s) - phys_sz // 2, round(top_y * ui_s)))
-        finally:
-            coin_down.close()
+        _draw_text(cd, (m, m), label, font=_load_font(max(24, round(22 * ui_s * 2)), bold=True), fill=(15, 20, 35), anchor="mm", shadow=False)
+        return patch.resize((phys_sz, phys_sz), Image.Resampling.LANCZOS)
     finally:
         patch.close()
 
 
-def _draw_ai_crest(base_img: Image.Image, cx: int, cy: int, radius: int = 42) -> None:
-    """Draws a crisp HiDPI 3D cyber-cyan holographic AI visor shield emblem."""
+def _draw_3d_coin(base_img: Image.Image, center_x: int, top_y: int, outcome: str) -> None:
+    """Draws a crisp HiDPI 3D metallic gold coin with outer halo, milled edge & dome highlight."""
     ui_s = base_img.info.get("ui_scale", 1.0)
-    r_p = max(16, round(radius * ui_s))
-    pad_p = round(10 * ui_s)
+    phys_sz = round(110 * ui_s)
+    coin_down = _coin_icon_patch(phys_sz, outcome.upper()[:5], round(ui_s * 100))
+    base_img.alpha_composite(coin_down, dest=(round(center_x * ui_s) - phys_sz // 2, round(top_y * ui_s)))
+
+
+@lru_cache(maxsize=4)
+def _ai_crest_patch(r_p: int, pad_p: int, ui_s_q: int) -> Image.Image:
+    ui_s = ui_s_q / 100.0
     pr = r_p + pad_p
     ss = 2
     box = pr * 2 * ss
@@ -804,9 +928,7 @@ def _draw_ai_crest(base_img: Image.Image, cx: int, cy: int, radius: int = 42) ->
         d.ellipse([m - r2 - 4, m - r2 + sh, m + r2 + 4, m + r2 + sh], fill=(2, 6, 16, 160))
         d.ellipse([m - r2 - 8, m - r2 - 8, m + r2 + 8, m + r2 + 8], fill=(34, 211, 238, 60))
         d.ellipse([m - r2, m - r2, m + r2, m + r2], fill=(10, 22, 46, 255), outline=(56, 232, 248, 255), width=max(3, round(3 * ui_s)))
-        # Top curved cyber dome highlight
         d.pieslice([m - r2 + 6, m - r2 + 5, m + r2 - 6, m + r2 // 3], 185, 355, fill=(28, 56, 98, 255))
-        # Glowing AI visor strip + twin cyan optics
         vw, vh = round(r2 * 1.18), round(r2 * 0.42)
         d.rounded_rectangle([m - vw // 2, m - vh // 2 + 2, m + vw // 2, m + vh // 2 + 2], radius=max(6, vh // 2), fill=(6, 12, 28, 255), outline=(34, 211, 238, 255), width=max(2, round(2 * ui_s)))
         eye_r = max(5, round(vh * 0.30))
@@ -814,22 +936,25 @@ def _draw_ai_crest(base_img: Image.Image, cx: int, cy: int, radius: int = 42) ->
         for ex in (m - eye_dx, m + eye_dx):
             d.ellipse([ex - eye_r - 4, m - eye_r - 2, ex + eye_r + 4, m + eye_r + 6], fill=(34, 211, 238, 95))
             d.ellipse([ex - eye_r, m - eye_r + 2, ex + eye_r, m + eye_r + 2], fill=(125, 249, 255, 255))
-        # Neural crown node
         d.line([(m, m - r2 + 4), (m, m - vh // 2 - 4)], fill=(56, 232, 248, 240), width=max(2, round(2 * ui_s)))
         d.ellipse([m - 6, m - r2 + 6, m + 6, m - r2 + 18], fill=(250, 204, 21, 255))
-        down = patch.resize((pr * 2, pr * 2), Image.Resampling.LANCZOS)
-        try:
-            base_img.alpha_composite(down, dest=(round(cx * ui_s) - pr, round(cy * ui_s) - pr))
-        finally:
-            down.close()
+        return patch.resize((pr * 2, pr * 2), Image.Resampling.LANCZOS)
     finally:
         patch.close()
 
 
-def _draw_wickets_icon(base_img: Image.Image, cx: int, cy: int, scale_px: int = 34, color: Tuple[int, int, int] = (248, 113, 113)) -> None:
-    """Draws HiDPI 3D shattered cricket stumps with flying tumbling bails."""
+def _draw_ai_crest(base_img: Image.Image, cx: int, cy: int, radius: int = 42) -> None:
+    """Draws a crisp HiDPI 3D cyber-cyan holographic AI visor shield emblem."""
     ui_s = base_img.info.get("ui_scale", 1.0)
-    phys = max(20, round(scale_px * ui_s))
+    r_p = max(16, round(radius * ui_s))
+    pad_p = round(10 * ui_s)
+    pr = r_p + pad_p
+    down = _ai_crest_patch(r_p, pad_p, round(ui_s * 100))
+    base_img.alpha_composite(down, dest=(round(cx * ui_s) - pr, round(cy * ui_s) - pr))
+
+
+@lru_cache(maxsize=4)
+def _wickets_icon_patch(phys: int, color: Tuple[int, int, int]) -> Image.Image:
     box = phys * 4
     patch = Image.new("RGBA", (box, box), (0, 0, 0, 0))
     try:
@@ -840,9 +965,7 @@ def _draw_wickets_icon(base_img: Image.Image, cx: int, cy: int, scale_px: int = 
         gap = round(phys * 0.34)
         top_y = m - stump_h // 2 + round(phys * 0.15)
         bot_y = top_y + stump_h
-        # Soft ground shadow
         d.ellipse([m - gap - stump_w * 2, bot_y - 4, m + gap + stump_w * 2, bot_y + 10], fill=(2, 6, 16, 155))
-        # 3 upright/tilted 3D stumps
         for idx, offset in enumerate((-gap, 0, gap)):
             tilt = -6 if idx == 0 else (10 if idx == 2 else 0)
             x0, x1 = m + offset - stump_w // 2, m + offset + stump_w // 2
@@ -851,16 +974,18 @@ def _draw_wickets_icon(base_img: Image.Image, cx: int, cy: int, scale_px: int = 
                 fill=(*color, 252),
                 outline=(*_tint_rgb(color, 0.55), 255),
             )
-        # Flying crimson-gold bails at top
         for bx, by, ang_dy in ((m - gap // 2 - 4, top_y - 16, -8), (m + gap // 2 + 8, top_y - 22, 10)):
             d.line([(bx - 12, by), (bx + 12, by + ang_dy)], fill=(253, 224, 71, 255), width=max(4, stump_w))
-        down = patch.resize((phys * 2, phys * 2), Image.Resampling.LANCZOS)
-        try:
-            base_img.alpha_composite(down, dest=(round(cx * ui_s) - phys, round(cy * ui_s) - phys))
-        finally:
-            down.close()
+        return patch.resize((phys * 2, phys * 2), Image.Resampling.LANCZOS)
     finally:
         patch.close()
+
+
+def _draw_wickets_icon(base_img: Image.Image, cx: int, cy: int, scale_px: int = 34, color: Tuple[int, int, int] = (248, 113, 113)) -> None:
+    """Draws HiDPI 3D shattered cricket stumps with flying tumbling bails."""
+    ui_s = base_img.info.get("ui_scale", 1.0)
+    phys = max(20, round(scale_px * ui_s))
+    base_img.alpha_composite(_wickets_icon_patch(phys, color), dest=(round(cx * ui_s) - phys, round(cy * ui_s) - phys))
 
 
 def _over_highlight(innings: InningsState, match: Optional[MatchState] = None) -> Tuple[str, str]:
@@ -952,6 +1077,52 @@ _HD_LANDSCAPE_SCALE = 1.6  # 800 logical -> 1280px native 720p HD width
 _HD_PORTRAIT_SCALE = 1.4   # 600x780 logical -> 840x1092 native HD portrait
 
 
+@lru_cache(maxsize=16)
+def _center_medallion_patch(r_p: int, pad_p: int, label: str, ring_col: Tuple[int, int, int], font_size: int, ui_s_q: int) -> Image.Image:
+    ui_s = ui_s_q / 100.0
+    pr = r_p + pad_p
+    ss = 2
+    box = pr * 2 * ss
+    patch = Image.new("RGBA", (box, box), (0, 0, 0, 0))
+    try:
+        md = ImageDraw.Draw(patch)
+        m = box // 2
+        r2 = r_p * ss
+        sh = round(5 * ui_s * ss)
+        halo_pad = round(6 * ui_s * ss)
+
+        md.ellipse([m - r2, m - r2 + sh, m + r2, m + r2 + sh], fill=(2, 5, 14, 165))
+        md.ellipse([m - r2 - halo_pad, m - r2 - halo_pad, m + r2 + halo_pad, m + r2 + halo_pad], outline=(*ring_col, 98), width=max(3, round(2 * ui_s * ss)))
+        md.ellipse([m - r2, m - r2, m + r2, m + r2], fill=(14, 19, 36, 238))
+
+        # Smooth clipped radial-like glass sheen fading cleanly toward center (no hard oval cutoff)
+        d_sheen = (r2 - 4) * 2
+        sheen_layer = Image.new("RGBA", (d_sheen, d_sheen), (0, 0, 0, 0))
+        try:
+            ramp = _sheen_ramp_strip().resize((d_sheen, max(2, d_sheen // 2)), Image.Resampling.BILINEAR)
+            try:
+                sheen_layer.paste(ramp, (0, 0))
+            finally:
+                ramp.close()
+            c_mask = _avatar_circle_mask(d_sheen)
+            sa = sheen_layer.getchannel("A")
+            clipped_a = ImageChops.darker(sa, c_mask)
+            sa.close()
+            sheen_layer.putalpha(clipped_a)
+            clipped_a.close()
+            patch.alpha_composite(sheen_layer, dest=(m - r2 + 4, m - r2 + 4))
+        finally:
+            sheen_layer.close()
+
+        md.ellipse([m - r2, m - r2, m + r2, m + r2], outline=(*ring_col, 255), width=max(4, round(2.6 * ui_s * ss)))
+        md.arc([m - r2 + 8, m - r2 + 8, m + r2 - 8, m + r2 - 8], 200, 340, fill=(255, 255, 255, 185), width=max(2, round(1.5 * ui_s * ss)))
+        f_lbl = _load_font(max(20, round(font_size * ui_s * ss)), bold=True)
+        _draw_text(md, (m, m), label, font=f_lbl, fill=ring_col, anchor="mm")
+        return patch.resize((pr * 2, pr * 2), Image.Resampling.LANCZOS)
+    finally:
+        patch.close()
+
+
 def _draw_center_medallion(
     draw: _ScaledDraw,
     cx: int,
@@ -963,14 +1134,89 @@ def _draw_center_medallion(
     y_bot: int = 282,
     r: int = 42,
 ) -> None:
-    """Draws a 3D glowing central glass orb & energy divider for split clash cards."""
+    """Draws a smooth supersampled 3D Liquid Glass orb & energy divider for split clash cards."""
     draw.line([(cx, y_top), (cx, cy - r - 6)], fill=ring_col, width=2)
     draw.line([(cx, cy + r + 6), (cx, y_bot)], fill=ring_col, width=2)
-    draw.ellipse([cx - r, cy - r + 5, cx + r, cy + r + 5], fill=(2, 5, 14, 165))
-    draw.ellipse([cx - r - 6, cy - r - 6, cx + r + 6, cy + r + 6], outline=(*ring_col, 92), width=2)
+    base_img = getattr(draw, "_img", None)
+    if base_img is not None:
+        ui_s = base_img.info.get("ui_scale", 1.0)
+        r_p = max(16, round(r * ui_s))
+        pad_p = round(10 * ui_s)
+        pr = r_p + pad_p
+        patch = _center_medallion_patch(r_p, pad_p, label, ring_col, font_size, round(ui_s * 100))
+        base_img.alpha_composite(patch, dest=(round(cx * ui_s) - pr, round(cy * ui_s) - pr))
+        return
     draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(16, 20, 38, 232), outline=ring_col, width=3)
-    draw.ellipse([cx - r + 9, cy - r + 4, cx + r - 9, cy - 6], fill=(38, 48, 82, 232))
     _draw_text(draw, (cx, cy), label, font=draw.font(font_size, bold=True), fill=ring_col, anchor="mm")
+
+
+def _clone_layout_canvas(base_img: Image.Image, scale: float) -> Tuple[Image.Image, _ScaledDraw]:
+    """Copy a pre-baked static layout surface and bind a fresh `_ScaledDraw` context."""
+    img = base_img.copy()
+    img.info["ui_scale"] = scale
+    return img, _ScaledDraw(img, ImageDraw.Draw(img), scale)
+
+
+@lru_cache(maxsize=2)
+def _over_layout_base(
+    theme: str,
+    card_outline: Tuple[int, int, int],
+    hl_col: Tuple[int, int, int],
+) -> Image.Image:
+    """Pre-bake static frosted-glass boxes and static labels for over summary cards."""
+    W, H = 800, 416
+    img, draw = _init_canvas(W, H, theme=theme, scale=_HD_LANDSCAPE_SCALE)
+    _draw_card_box(img, [24, 70, W - 24, 206], radius=16, fill=(12, 16, 28), outline=card_outline, width=2)
+    _draw_card_box(img, [24, 214, W - 24, 272], radius=12, fill=(10, 14, 26), outline=(76, 98, 142), width=1, shadow=False, alpha=145)
+    _draw_text(draw, (40, 233), "THIS OVER:", font=draw.font(18, bold=True), fill=(210, 224, 245))
+    _draw_card_box(img, [24, 282, W - 24, 374], radius=14, fill=(14, 26, 36), outline=hl_col, width=2)
+    return img
+
+
+_PLAYER_GRID_LABELS: Tuple[Tuple[str, str], ...] = (
+    ("RUNS", "HIGH SCORE"),
+    ("BATTING AVG", "STRIKE RATE"),
+    ("4s / 6s", "50s / 100s"),
+    ("WICKETS", "ECONOMY"),
+    ("MOTM AWARDS", "CUPS WON"),
+)
+
+
+@lru_cache(maxsize=2)
+def _player_layout_base(
+    tier: str,
+    frame_col: Tuple[int, int, int],
+    portrait_theme: str,
+) -> Image.Image:
+    """Pre-bake all 14 frosted-glass boxes, brackets, stars, tier badge, and static labels for career cards."""
+    W, H = 600, 780
+    img, draw = _init_canvas(W, H, theme=portrait_theme, scale=_HD_PORTRAIT_SCALE)
+    f_brand = draw.font(16, bold=True)
+    f_lbl = draw.font(13, bold=True)
+
+    _draw_card_box(img, [16, 16, W - 16, H - 16], radius=22, fill=(9, 13, 24), outline=frame_col, width=3, shadow=False, alpha=84)
+    _draw_card_box(img, [30, 28, W - 30, 72], radius=12, fill=(12, 18, 34), outline=frame_col, width=1, shadow=True, alpha=148)
+    _draw_corner_brackets(draw, W, H, frame_col, pad=6, arm=14)
+    _draw_text(draw, (46, 42), "JPL CRICKET • CAREER CARD", font=f_brand, fill=frame_col)
+    _draw_badge_pill(draw, W - 44, 50, tier, fill=frame_col, text_fill=(15, 20, 35), font_size=13, anchor="ra")
+    if tier == "LEGEND":
+        _draw_star(draw, 54, 114, 11, frame_col)
+        _draw_star(draw, W - 54, 114, 11, frame_col)
+
+    for row_idx, (l1, l2) in enumerate(_PLAYER_GRID_LABELS):
+        ry = 276 + row_idx * 64
+        for col_i, (x1, x2, lbl) in enumerate(((30, 290, l1), (310, W - 30, l2))):
+            cell_outline = frame_col if (row_idx + col_i) % 2 == 0 else (76, 112, 168)
+            _draw_card_box(img, [x1, ry, x2, ry + 54], radius=12, fill=(12, 18, 34), outline=cell_outline, width=1, shadow=True, alpha=145)
+            _draw_text(draw, (x1 + 14, ry + 7), lbl, font=f_lbl, fill=(170, 194, 226))
+
+    _draw_card_box(img, [30, 598, W - 30, 672], radius=12, fill=(10, 15, 28), outline=frame_col, width=1, shadow=True, alpha=145)
+    _draw_text(draw, (44, 610), "WIN RATE", font=f_lbl, fill=(195, 214, 240))
+    _draw_text(draw, (44, 644), "BOUNDARY %", font=f_lbl, fill=(195, 214, 240))
+
+    _draw_card_box(img, [30, 684, W - 30, 748], radius=12, fill=(18, 16, 36), outline=frame_col, width=1, shadow=True, alpha=148)
+    _draw_text(draw, (46, 694), "ACHIEVEMENT BADGES", font=f_lbl, fill=frame_col)
+    return img
 
 
 class ScoreboardImageGenerator:
@@ -1004,12 +1250,12 @@ class ScoreboardImageGenerator:
         else:
             theme, accent, card_outline = "cyber_cyan", (52, 211, 153), (34, 211, 238)
 
-        img, draw = _init_canvas(W, H, theme=theme, scale=_HD_LANDSCAPE_SCALE)
+        hl_col = (248, 113, 113) if has_wicket else ((250, 204, 21) if over_runs >= 18 else (52, 211, 153))
+        img, draw = _clone_layout_canvas(_over_layout_base(theme, card_outline, hl_col), _HD_LANDSCAPE_SCALE)
 
         f_title = draw.font(24, bold=True)
         f_score = draw.font(42, bold=True)
         f_sub = draw.font(18, bold=False)
-        f_bold = draw.font(18, bold=True)
         f_small = draw.font(14, bold=False)
 
         over_num = max(1, match.solo_completed_overs if match.is_solo_rotation else (innings.balls // 6))
@@ -1018,7 +1264,6 @@ class ScoreboardImageGenerator:
         default_hdr = f"OVER {over_num} | SOLO" if match.is_solo_rotation else f"OVER {over_num} | {inn_label}"
         _draw_header(img, draw, W, "JPL CRICKET", title_override or default_hdr, accent=accent, live_dot=True)
 
-        _draw_card_box(img, [24, 70, W - 24, 206], radius=16, fill=(12, 16, 28), outline=card_outline, width=2)
         bat_name = _clean_name(innings.batsman_username, 16)
         bowl_name = _clean_name(innings.bowler_username, 16)
         _draw_avatar_circle(img, draw, 66, 114, 24, bat_name, avatars.get(innings.batsman_id), ring_color=accent)
@@ -1044,13 +1289,9 @@ class ScoreboardImageGenerator:
             proj_txt = f"  •  PROJ {proj}" if proj > 0 else ""
             _draw_text(draw, (44, 162), f"4s: {innings.fours}  •  6s: {innings.sixes}{proj_txt}", font=f_small, fill=(180, 204, 236))
 
-        _draw_card_box(img, [24, 214, W - 24, 272], radius=12, fill=(10, 14, 26), outline=(76, 98, 142), width=1, shadow=False, alpha=145)
-        _draw_text(draw, (40, 233), "THIS OVER:", font=f_bold, fill=(210, 224, 245))
         _draw_ball_strip(img, 175, 243, last_balls)
 
         hl_title, hl_detail = _over_highlight(innings, match)
-        hl_col = (248, 113, 113) if has_wicket else ((250, 204, 21) if over_runs >= 18 else (52, 211, 153))
-        _draw_card_box(img, [24, 282, W - 24, 374], radius=14, fill=(14, 26, 36), outline=hl_col, width=2)
         _draw_badge_pill(draw, 42, 296, hl_title, fill=hl_col, text_fill=(12, 18, 28), font_size=12)
         _draw_text(draw, (42, 332), hl_detail, font=f_sub, fill=(242, 248, 255))
 
@@ -1271,22 +1512,11 @@ class ScoreboardImageGenerator:
         else:
             tier, frame_col, portrait_theme = "ROOKIE", (56, 189, 248), "card_neon_portrait"
 
-        img, draw = _init_canvas(W, H, theme=portrait_theme, scale=_HD_PORTRAIT_SCALE)
-        f_brand = draw.font(16, bold=True)
+        img, draw = _clone_layout_canvas(_player_layout_base(tier, frame_col, portrait_theme), _HD_PORTRAIT_SCALE)
         f_name = draw.font(26, bold=True)
         f_val = draw.font(22, bold=True)
         f_lbl = draw.font(13, bold=True)
         f_sub = draw.font(15, bold=False)
-
-        _draw_card_box(img, [16, 16, W - 16, H - 16], radius=22, fill=(9, 13, 24), outline=frame_col, width=3, shadow=False, alpha=84)
-        _draw_card_box(img, [30, 28, W - 30, 72], radius=12, fill=(12, 18, 34), outline=frame_col, width=1, shadow=True, alpha=148)
-        _draw_corner_brackets(draw, W, H, frame_col, pad=6, arm=14)
-
-        _draw_text(draw, (46, 42), "JPL CRICKET • CAREER CARD", font=f_brand, fill=frame_col)
-        _draw_badge_pill(draw, W - 44, 50, tier, fill=frame_col, text_fill=(15, 20, 35), font_size=13, anchor="ra")
-        if tier == "LEGEND":
-            _draw_star(draw, 54, 114, 11, frame_col)
-            _draw_star(draw, W - 54, 114, 11, frame_col)
 
         clean = _clean_name(username, 20)
         elo = int(stats.get("elo", 1000))
@@ -1304,37 +1534,30 @@ class ScoreboardImageGenerator:
         _draw_text(draw, (W // 2, 226), clean.upper(), font=f_name, fill=(255, 255, 255), anchor="mm")
         _draw_text(draw, (W // 2, 254), f"ELO {elo} ({elo_rank})  •  MATCHES: {stats.get('matches_played', 0)}  •  STREAK: {stats.get('highest_streak', 0)}", font=f_sub, fill=(195, 214, 242), anchor="mm")
 
-        grid = [
-            ("RUNS", str(runs), "HIGH SCORE", str(stats.get("highest_score", 0))),
-            ("BATTING AVG", str(stats.get("batting_average", 0.0)), "STRIKE RATE", str(stats.get("strike_rate", 0.0))),
-            ("4s / 6s", f"{stats.get('fours', 0)} / {stats.get('sixes', 0)}", "50s / 100s", f"{stats.get('fifties', 0)} / {stats.get('hundreds', 0)}"),
-            ("WICKETS", str(stats.get("wickets_taken", 0)), "ECONOMY", str(stats.get("economy_rate", 0.0))),
-            ("MOTM AWARDS", str(stats.get("motm_awards", 0)), "CUPS WON", str(stats.get("tournament_victories", 0))),
-        ]
-        for row_idx, (l1, v1, l2, v2) in enumerate(grid):
+        values_grid = (
+            (str(runs), str(stats.get("highest_score", 0))),
+            (str(stats.get("batting_average", 0.0)), str(stats.get("strike_rate", 0.0))),
+            (f"{stats.get('fours', 0)} / {stats.get('sixes', 0)}", f"{stats.get('fifties', 0)} / {stats.get('hundreds', 0)}"),
+            (str(stats.get("wickets_taken", 0)), str(stats.get("economy_rate", 0.0))),
+            (str(stats.get("motm_awards", 0)), str(stats.get("tournament_victories", 0))),
+        )
+        for row_idx, (v1, v2) in enumerate(values_grid):
             ry = 276 + row_idx * 64
-            for col_i, (x1, x2, lbl, val) in enumerate(((30, 290, l1, v1), (310, W - 30, l2, v2))):
-                cell_outline = frame_col if (row_idx + col_i) % 2 == 0 else (76, 112, 168)
-                _draw_card_box(img, [x1, ry, x2, ry + 54], radius=12, fill=(12, 18, 34), outline=cell_outline, width=1, shadow=True, alpha=145)
-                _draw_text(draw, (x1 + 14, ry + 7), lbl, font=f_lbl, fill=(170, 194, 226))
-                _draw_text(draw, (x1 + 14, ry + 24), val, font=f_val, fill=(255, 222, 85))
+            _draw_text(draw, (44, ry + 24), v1, font=f_val, fill=(255, 222, 85))
+            _draw_text(draw, (324, ry + 24), v2, font=f_val, fill=(255, 222, 85))
 
         win_pct = min(100.0, max(0.0, float(stats.get("win_percentage", 0.0))))
         b_runs = stats.get("fours", 0) * 4 + stats.get("sixes", 0) * 6
         b_pct = round((b_runs / runs) * 100.0, 1) if runs > 0 else 0.0
-        _draw_card_box(img, [30, 598, W - 30, 672], radius=12, fill=(10, 15, 28), outline=frame_col, width=1, shadow=True, alpha=145)
-        for by, lbl, pct_val, bar_col in (
-            (610, "WIN RATE", win_pct, (52, 211, 153)),
-            (644, "BOUNDARY %", min(100.0, b_pct), (250, 204, 21)),
+        for by, pct_val, bar_col in (
+            (610, win_pct, (52, 211, 153)),
+            (644, min(100.0, b_pct), (250, 204, 21)),
         ):
-            _draw_text(draw, (44, by), lbl, font=f_lbl, fill=(195, 214, 240))
             _draw_3d_progress_bar(draw, 154, by + 2, 488, by + 14, pct_val / 100.0, bar_col)
             _draw_text(draw, (W - 44, by), f"{pct_val:.1f}%", font=f_lbl, fill=bar_col, anchor="ra")
 
         badges = stats.get("badges", []) or []
         badge_txt = ", ".join(b.replace("_", " ").title() for b in badges[:4]) or "Play matches to unlock badges!"
-        _draw_card_box(img, [30, 684, W - 30, 748], radius=12, fill=(18, 16, 36), outline=frame_col, width=1, shadow=True, alpha=148)
-        _draw_text(draw, (46, 694), "ACHIEVEMENT BADGES", font=f_lbl, fill=frame_col)
         _draw_text(draw, (46, 716), badge_txt[:52], font=f_sub, fill=(242, 248, 255))
         return _to_jpeg_bytes(img)
 

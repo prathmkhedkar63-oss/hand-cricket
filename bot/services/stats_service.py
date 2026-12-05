@@ -292,6 +292,23 @@ class StatsService:
         return best
 
     @staticmethod
+    def _record_recent_match(rec: Dict[str, Any], match: MatchState) -> None:
+        """Keep at most 5 newest completed match summaries per player for O(1) /history lookups."""
+        status_val = match.status.value if hasattr(match.status, "value") else str(match.status)
+        entry = {
+            "match_id": match.match_id,
+            "player1_username": match.player1_username or str(match.player1_id),
+            "player2_username": match.player2_username or str(match.player2_id),
+            "result_text": match.result_text or status_val,
+            "status": status_val,
+            "created_at": match.created_at,
+        }
+        recent = [r for r in (rec.get("recent_matches") or []) if isinstance(r, dict) and r.get("match_id") != match.match_id]
+        recent.insert(0, entry)
+        recent.sort(key=lambda r: float(r.get("created_at") or 0.0), reverse=True)
+        rec["recent_matches"] = recent[:5]
+
+    @staticmethod
     async def update_match_stats(match: MatchState):
         """
         Updates statistics for human players upon match completion (skips AI Bot ID).
@@ -418,6 +435,7 @@ class StatsService:
         for s in [x for x in (p1_stats, p2_stats) if x]:
             StatsService._recalc_career_rates(s)
             StatsService.evaluate_badges(s)
+            StatsService._record_recent_match(s, match)
 
         await db.save("statistics", stats)
         StatsService.schedule_leaderboard_refresh()
@@ -492,6 +510,7 @@ class StatsService:
                     rec["elo"] = max(800, cur_elo - 6) if cur_elo > 800 else cur_elo
                 StatsService._recalc_career_rates(rec)
                 StatsService.evaluate_badges(rec)
+                StatsService._record_recent_match(rec, match)
 
         await db.save("statistics", stats)
         StatsService.schedule_leaderboard_refresh()

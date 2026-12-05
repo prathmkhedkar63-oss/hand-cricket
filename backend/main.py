@@ -14,7 +14,6 @@ from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from pathlib import Path
 
 from config.settings import settings
 from backend.authentication.auth import create_access_token
@@ -24,6 +23,11 @@ from backend.api.matches import router as matches_router
 from backend.api.hosts import router as hosts_router
 from backend.api.settings import router as settings_router
 from database.json_manager import db
+
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
 
 _enable_docs = os.environ.get("ENABLE_API_DOCS", "0").strip().lower() in {"1", "true", "yes"}
 app = FastAPI(
@@ -99,7 +103,10 @@ async def telegram_webhook(request: Request):
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Bot dispatcher not ready")
 
     from aiogram.types import Update
-    payload = await request.json()
+    if _orjson is not None:
+        payload = _orjson.loads(await request.body())
+    else:
+        payload = await request.json()
     update = Update.model_validate(payload, context={"bot": bot})
     task = asyncio.create_task(dp.feed_update(bot, update))
     _bg_webhook_tasks.add(task)
@@ -108,13 +115,31 @@ async def telegram_webhook(request: Request):
     await asyncio.wait({task}, timeout=0.025)
     return {"ok": True}
 
+_health_prev_cpu = None
+_health_prev_wall = None
+
+
 @app.get("/health", tags=["Health"])
 async def health_check():
+    global _health_prev_cpu, _health_prev_wall
+    from bot.services.system_metrics import collect_runtime_metrics
+
+    snap = collect_runtime_metrics(_health_prev_cpu, _health_prev_wall)
+    _health_prev_cpu = snap["cpu_time"]
+    _health_prev_wall = snap["wall_time"]
     return {
         "status": "healthy",
         "storage": "postgresql" if db.using_external_db else "json",
         "bot_mode": "webhook" if getattr(app.state, "webhook_enabled", False) else "polling",
-        "timestamp": time.time()
+        "timestamp": time.time(),
+        "ram_mb": snap["ram_mb"],
+        "peak_ram_mb": snap["peak_ram_mb"],
+        "cpu_pct": snap["cpu_pct"],
+        "cpu_norm_pct": snap["cpu_norm_pct"],
+        "db_cached_tables": snap["db_cached_tables"],
+        "active_matches": snap["active_matches"],
+        "pending_balls": snap["pending_balls"],
+        "avatar_cache": snap["avatar_cache"],
     }
 
 # Mount admin panel static files if built

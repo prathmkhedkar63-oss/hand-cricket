@@ -426,3 +426,189 @@ async def test_cmd_bot_mention_parsing_and_rate_limit_resilience():
             else:
                 cb.message.reply.assert_awaited_once()
                 cb.answer.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_commands_reply_to_sender_message():
+    from unittest.mock import AsyncMock, MagicMock
+    from bot.handlers.player_handlers import cmd_rules, cmd_help
+    from bot.services.media_service import MediaService
+
+    rules_msg = MagicMock()
+    rules_msg.message_id = 8842
+    rules_msg.answer = AsyncMock()
+    await cmd_rules(rules_msg)
+    rules_msg.answer.assert_awaited_once()
+    assert rules_msg.answer.call_args.kwargs.get("reply_to_message_id") == 8842
+    assert rules_msg.answer.call_args.kwargs.get("allow_sending_without_reply") is True
+
+    help_msg = MagicMock()
+    help_msg.message_id = 8843
+    help_msg.answer = AsyncMock()
+    await cmd_help(help_msg)
+    assert help_msg.answer.call_args.kwargs.get("reply_to_message_id") == 8843
+
+    mock_bot = AsyncMock()
+    mock_bot.send_photo.return_value = MagicMock(message_id=101, photo=None)
+    await MediaService.send_with_image(mock_bot, -1001, "welcome", "hello", reply_to_message_id=9921)
+    mock_bot.send_photo.assert_awaited_once()
+    assert mock_bot.send_photo.call_args.kwargs.get("reply_to_message_id") == 9921
+    assert mock_bot.send_photo.call_args.kwargs.get("allow_sending_without_reply") is True
+
+    # Generated images also preserve reply targeting on fallback
+    fail_bot = AsyncMock()
+    fail_bot.send_photo = AsyncMock(side_effect=RuntimeError("photo err"))
+    fail_bot.send_message = AsyncMock()
+    await MediaService.send_generated_image(fail_bot, -1001, b"jpg", "card.jpg", "cap", reply_to_message_id=777)
+    assert fail_bot.send_message.call_args.kwargs.get("reply_to_message_id") == 777
+    assert fail_bot.send_message.call_args.kwargs.get("allow_sending_without_reply") is True
+
+    # Shared group arena broadcasts stay standalone without reply_to_message_id
+    import inspect
+    from bot.services.game_service import GameService
+    from bot.services.solo_tournament_service import SoloTournamentService
+
+    broadcast_bot = AsyncMock()
+    broadcast_bot.send_photo.return_value = MagicMock(message_id=102, photo=None)
+    await MediaService.send_with_image(broadcast_bot, -1001, "welcome", "public host card")
+    assert "reply_to_message_id" not in broadcast_bot.send_photo.call_args.kwargs
+    assert "allow_sending_without_reply" not in broadcast_bot.send_photo.call_args.kwargs
+
+    await MediaService.send_generated_image(broadcast_bot, -1001, b"jpg", "vs.jpg", "match start")
+    assert "reply_to_message_id" not in broadcast_bot.send_photo.call_args.kwargs
+
+    assert "reply_to_message_id" not in inspect.signature(SoloTournamentService.start_countdown).parameters
+    assert "reply_to_message_id" not in inspect.signature(GameService.start_new_match).parameters
+
+
+@pytest.mark.asyncio
+async def test_auth_version_fast_path_and_skip_unchanged_bot_commands(tmp_path):
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from bot import setup_bot
+    from bot.bot_instance import setup_bot_commands
+    from bot.middlewares.auth_middleware import AuthMiddleware
+    from database.json_manager import JSONDatabaseManager
+
+    # 1. AuthMiddleware version-guarded fast path avoids redundant db.load("users")/"settings" on warm hits
+    #    and immediately sees live bot_enabled / ban updates
+    iso_db = JSONDatabaseManager(data_dir=tmp_path / "auth_fast")
+    auth_mw = AuthMiddleware()
+    handler = AsyncMock(return_value="ok")
+    user_obj = MagicMock(id=712345, username="ZeroLookup", full_name="Zero Lookup", first_name="Zero")
+    ev = MagicMock(chat=None, text="4", answer=AsyncMock(), reply=AsyncMock())
+
+    with patch("bot.middlewares.auth_middleware.db", iso_db), \
+         patch("bot.services.stats_service.db", iso_db):
+        assert await auth_mw(handler, ev, {"event_from_user": user_obj}) == "ok"
+        with patch.object(iso_db, "load", wraps=iso_db.load) as spy_load:
+            assert await auth_mw(handler, ev, {"event_from_user": user_obj}) == "ok"
+            # Warm repeat with unchanged users & settings performs 0 db.load calls
+            assert spy_load.await_count == 0
+
+        # Toggling bot_enabled bumps settings table_version -> immediately enforces stop
+        s = await iso_db.load("settings")
+        s["bot_enabled"] = False
+        await iso_db.save("settings", s)
+        assert await auth_mw(handler, ev, {"event_from_user": user_obj}) is None
+
+    AuthMiddleware._seen_users.pop(712345, None)
+    AuthMiddleware._seen_user_records.pop(712345, None)
+
+    # 2. setup_bot_commands(..., skip_if_unchanged=True) registers once and skips repeat API syncs
+    from bot.bot_instance import create_bot
+    bot = create_bot()
+    calls = []
+
+    async def fake_req(b, method, **kwargs):
+        calls.append(type(method).__name__)
+        return True
+
+    bot.session.make_request = AsyncMock(side_effect=fake_req)
+    with patch("database.json_manager.db", iso_db):
+        await setup_bot_commands(bot, skip_if_unchanged=True)
+        assert calls.count("SetMyCommands") == 3
+        calls.clear()
+        await setup_bot_commands(bot, skip_if_unchanged=True)
+        assert calls.count("SetMyCommands") == 0
+
+
+@pytest.mark.asyncio
+async def test_owner_live_health_monitor_and_auto_stop_on_command(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from aiogram.types import Message
+    from database.json_manager import JSONDatabaseManager
+    from bot.handlers import admin_handlers
+    from bot.middlewares.auth_middleware import AuthMiddleware
+    from config.settings import settings
+
+    iso_db = JSONDatabaseManager(data_dir=tmp_path / "owner_health")
+    owner_id = 91929394
+    other_id = 51525354
+    monkeypatch.setattr(settings, "SUPER_ADMIN_ID", owner_id)
+    monkeypatch.setattr(admin_handlers, "_HEALTH_TICK_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(admin_handlers, "_HEALTH_MAX_TICKS", 50)
+
+    bot = MagicMock()
+    bot.edit_message_text = AsyncMock()
+    sent_msg = MagicMock(message_id=777, chat=MagicMock(id=owner_id))
+
+    # 1. Non-owner cannot start live /health monitor
+    non_owner_msg = MagicMock(spec=Message)
+    non_owner_msg.from_user = MagicMock(id=other_id, username="random_player")
+    non_owner_msg.chat = MagicMock(id=other_id, type="private")
+    non_owner_msg.text = "/health"
+    non_owner_msg.bot = bot
+    non_owner_msg.answer = AsyncMock()
+    await admin_handlers.cmd_health(non_owner_msg)
+    assert admin_handlers.has_active_health_monitor(other_id) is False
+    non_owner_msg.answer.assert_awaited_once()
+    assert "Owner" in non_owner_msg.answer.await_args.args[0]
+
+    # 2. Owner /health starts text-only live monitor that updates tick-to-tick
+    owner_msg = MagicMock(spec=Message)
+    owner_msg.from_user = MagicMock(id=owner_id, username="OwnerDev", full_name="Owner Dev", first_name="Owner")
+    owner_msg.chat = MagicMock(id=owner_id, type="private")
+    owner_msg.text = "/health"
+    owner_msg.bot = bot
+    owner_msg.answer = AsyncMock(return_value=sent_msg)
+
+    try:
+        await admin_handlers.cmd_health(owner_msg)
+        assert admin_handlers.has_active_health_monitor(owner_id) is True
+        initial_text = owner_msg.answer.await_args.args[0]
+        assert "RAM:" in initial_text and "CPU:" in initial_text and "Tick #1" in initial_text
+
+        await asyncio.sleep(0.05)
+        assert bot.edit_message_text.await_count >= 2
+        tick_texts = [c.kwargs["text"] for c in bot.edit_message_text.await_args_list]
+        assert any("Tick #2" in t and "RAM:" in t and "CPU:" in t for t in tick_texts)
+
+        # 3. Running ANY other /command via AuthMiddleware stops live updates immediately
+        auth_mw = AuthMiddleware()
+        next_handler = AsyncMock(return_value="handled")
+        stats_msg = MagicMock(spec=Message)
+        stats_msg.from_user = owner_msg.from_user
+        stats_msg.chat = owner_msg.chat
+        stats_msg.text = "/stats"
+        stats_msg.answer = AsyncMock()
+        stats_msg.reply = AsyncMock()
+
+        with patch("bot.middlewares.auth_middleware.db", iso_db), \
+             patch("bot.services.stats_service.db", iso_db):
+            res = await auth_mw(next_handler, stats_msg, {"event_from_user": owner_msg.from_user, "bot": bot})
+        assert res == "handled"
+        next_handler.assert_awaited_once()
+        assert admin_handlers.has_active_health_monitor(owner_id) is False
+        assert "STOPPED" in bot.edit_message_text.await_args_list[-1].kwargs["text"]
+
+        # Verify no more edits arrive after stopping
+        edits_at_stop = bot.edit_message_text.await_count
+        await asyncio.sleep(0.04)
+        assert bot.edit_message_text.await_count == edits_at_stop
+    finally:
+        await admin_handlers.stop_health_monitor(owner_id, reason="cleanup")
+        AuthMiddleware._seen_users.pop(owner_id, None)
+        AuthMiddleware._seen_user_records.pop(owner_id, None)
+        from bot.services.media_service import MediaService
+        MediaService.invalidate_dm_verified(bot, owner_id)

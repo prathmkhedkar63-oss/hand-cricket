@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     WEBHOOK_SECRET: Optional[str] = os.environ.get("WEBHOOK_SECRET")
 
     # Backend API
+    API_ENABLED: bool = os.environ.get("API_ENABLED", "true").strip().lower() not in {"0", "false", "no"}
     API_HOST: str = "0.0.0.0"
     API_PORT: int = int(os.environ.get("PORT", os.environ.get("API_PORT", 8000)))
     SECRET_KEY: str = "super-secret-jwt-key-change-this-in-production-1234567890"

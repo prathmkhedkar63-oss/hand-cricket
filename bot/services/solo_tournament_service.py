@@ -189,7 +189,7 @@ class SoloTournamentService:
                 image_bytes=lobby_bytes,
                 filename="solo_lobby.jpg",
                 caption=announcement,
-                reply_markup=get_tournament_register_keyboard(tournament_id)
+                reply_markup=get_tournament_register_keyboard(tournament_id),
             )
             if msg and isinstance(getattr(msg, "message_id", None), int):
                 t["countdown_message_id"] = msg.message_id

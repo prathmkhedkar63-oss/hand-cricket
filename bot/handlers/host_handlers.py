@@ -13,6 +13,7 @@ from bot.services.host_tournament_service import HostTournamentService
 from bot.services.tournament_service import TournamentService
 from bot.services.stats_service import StatsService, resolve_player_name, format_user_tag
 from bot.services.game_service import GameService
+from bot.services.media_service import MediaService, reply_command
 from bot.keyboards.host_keyboards import get_host_dashboard_keyboard
 from bot.middlewares.auth_middleware import is_admin_user
 from game_engine.models import MatchStatus
@@ -265,14 +266,14 @@ async def on_claim_host(callback: CallbackQuery):
 async def _handle_team_modify(message: Message, team_name: str, action: str):
     t = await get_active_host_tournament(message)
     if not t:
-        await message.answer("⚠️ No active host tournament found in this group where you are the host.")
+        await reply_command(message, "⚠️ No active host tournament found in this group where you are the host.")
         return
 
     players = await resolve_player(message, message.text)
     if not players:
         cmd = "add" if action == "add" else "remove"
         suffix = "a" if team_name == "Team A" else "b"
-        await message.answer(f"Reply to a player or pass players after /{cmd}_{suffix}.")
+        await reply_command(message, f"Reply to a player or pass players after /{cmd}_{suffix}.")
         return
 
     tid = t["tournament_id"]
@@ -299,26 +300,26 @@ async def _handle_team_modify(message: Message, team_name: str, action: str):
     if notes:
         parts.append(f"⚠️ {' | '.join(notes)}")
     if parts:
-        await message.answer("\n".join(parts), parse_mode="HTML")
+        await reply_command(message, "\n".join(parts), parse_mode="HTML")
 
 async def _handle_team_rename(message: Message, team_key: str):
     t = await get_active_host_tournament(message)
     if not t:
-        await message.answer("⚠️ No active host tournament found where you are the host.")
+        await reply_command(message, "⚠️ No active host tournament found where you are the host.")
         return
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
         suffix = "a" if team_key == "Team A" else "b"
-        await message.answer(f"Usage: <code>/teamname_{suffix} Team Name</code>", parse_mode="HTML")
+        await reply_command(message, f"Usage: <code>/teamname_{suffix} Team Name</code>", parse_mode="HTML")
         return
     tid = t["tournament_id"]
     ok, msg = await HostTournamentService.set_team_name(tid, team_key, parts[1])
     if not ok:
-        await message.answer(f"⚠️ {msg}")
+        await reply_command(message, f"⚠️ {msg}")
         return
     teams_data = await HostTournamentService.get_teams(tid)
     await _upsert_host_roster_message(t, teams_data, message)
-    await message.answer(f"✏️ {msg}", parse_mode="HTML")
+    await reply_command(message, f"✏️ {msg}", parse_mode="HTML")
 
 @router.message(Command("teamname_a"))
 async def cmd_teamname_a(message: Message):
@@ -351,7 +352,7 @@ async def cmd_swap_player(message: Message):
     """
     t = await get_active_host_tournament(message)
     if not t:
-        await message.answer("⚠️ No active host tournament found where you are the host.")
+        await reply_command(message, "⚠️ No active host tournament found where you are the host.")
         return
 
     args = (message.text or "").split()
@@ -366,80 +367,80 @@ async def cmd_swap_player(message: Message):
     players = await resolve_player(message, f"/swap {rest_text}")
 
     if slot_num is None or not players:
-        await message.answer("Provide the roster number and the new player to swap in.")
+        await reply_command(message, "Provide the roster number and the new player to swap in.")
         return
 
     new_uid, new_uname = players[0]
     tid = t["tournament_id"]
     ok, msg = await HostTournamentService.swap_player(tid, slot_num, new_uid, new_uname)
     if not ok:
-        await message.answer(f"⚠️ {msg}")
+        await reply_command(message, f"⚠️ {msg}")
         return
 
     await TournamentService.register_player(tid, new_uid, new_uname)
     teams_data = await HostTournamentService.get_teams(tid)
     await _upsert_host_roster_message(t, teams_data, message)
-    await message.answer(f"🔄 {format_user_tag(new_uid, new_uname)} joined via swap! ({msg})", parse_mode="HTML")
+    await reply_command(message, f"🔄 {format_user_tag(new_uid, new_uname)} joined via swap! ({msg})", parse_mode="HTML")
 
 @router.message(Command("cap_a"))
 async def cmd_set_cap_a(message: Message):
     t = await get_active_host_tournament(message)
     if not t:
-        await message.answer("⚠️ No active host tournament found where you are the host.")
+        await reply_command(message, "⚠️ No active host tournament found where you are the host.")
         return
 
     players = await resolve_player(message, message.text)
     if not players:
-        await message.answer("Reply to a player or specify the captain after /cap_a.")
+        await reply_command(message, "Reply to a player or specify the captain after /cap_a.")
         return
 
     uid, uname = players[0]
     ok, cap_msg = await HostTournamentService.set_captain(t["tournament_id"], "Team A", uid, uname)
     if not ok:
-        await message.answer(f"⚠️ {cap_msg}")
+        await reply_command(message, f"⚠️ {cap_msg}")
         return
     if t.get("roster_message_id"):
         teams_data = await HostTournamentService.get_teams(t["tournament_id"])
         await _upsert_host_roster_message(t, teams_data, message)
-    await message.answer(f"👑 <b>Captain for TEAM A:</b> {format_user_tag(uid, uname)}", parse_mode="HTML")
+    await reply_command(message, f"👑 <b>Captain for TEAM A:</b> {format_user_tag(uid, uname)}", parse_mode="HTML")
 
 @router.message(Command("cap_b"))
 async def cmd_set_cap_b(message: Message):
     t = await get_active_host_tournament(message)
     if not t:
-        await message.answer("⚠️ No active host tournament found where you are the host.")
+        await reply_command(message, "⚠️ No active host tournament found where you are the host.")
         return
 
     players = await resolve_player(message, message.text)
     if not players:
-        await message.answer("Reply to a player or specify the captain after /cap_b.")
+        await reply_command(message, "Reply to a player or specify the captain after /cap_b.")
         return
 
     uid, uname = players[0]
     ok, cap_msg = await HostTournamentService.set_captain(t["tournament_id"], "Team B", uid, uname)
     if not ok:
-        await message.answer(f"⚠️ {cap_msg}")
+        await reply_command(message, f"⚠️ {cap_msg}")
         return
     if t.get("roster_message_id"):
         teams_data = await HostTournamentService.get_teams(t["tournament_id"])
         await _upsert_host_roster_message(t, teams_data, message)
-    await message.answer(f"👑 <b>Captain for TEAM B:</b> {format_user_tag(uid, uname)}", parse_mode="HTML")
+    await reply_command(message, f"👑 <b>Captain for TEAM B:</b> {format_user_tag(uid, uname)}", parse_mode="HTML")
 
 @router.message(Command("overs"))
 async def cmd_set_overs(message: Message):
     t = await get_active_host_tournament(message)
     if not t:
-        await message.answer("⚠️ No active host tournament found where you are the host.")
+        await reply_command(message, "⚠️ No active host tournament found where you are the host.")
         return
 
     args = message.text.split()
     if len(args) < 2 or not args[1].isdigit():
-        await message.answer("Specify the number of overs (1-20) after /overs.")
+        await reply_command(message, "Specify the number of overs (1-20) after /overs.")
         return
 
     overs = int(args[1])
     if overs < 1 or overs > 20:
-        await message.answer("⚠️ Overs must be between 1 and 20.")
+        await reply_command(message, "⚠️ Overs must be between 1 and 20.")
         return
 
     tournaments = await db.load("tournaments")
@@ -447,7 +448,8 @@ async def cmd_set_overs(message: Message):
     tournaments[tid]["max_balls"] = overs * 6
     await db.save("tournaments", tournaments)
 
-    await message.answer(
+    await reply_command(
+        message,
         f"⚙️ <b>MATCH OVERS CONFIGURED!</b>\n\n"
         f"Overs per innings: <b>{overs} Overs</b> ({overs * 6} Balls)\n"
         f"Tournament: <b>{html.escape(str(t['name']))}</b>",
@@ -465,7 +467,7 @@ async def cmd_view_teams(message: Message, bot: Optional[Bot] = None):
                 break
 
     if not target_t:
-        await message.answer("No active host tournament currently open in this group. Start one with /start_tournament!")
+        await reply_command(message, "No active host tournament currently open in this group. Start one with /start_tournament!")
         return
 
     teams_data = await HostTournamentService.get_teams(target_t["tournament_id"])
@@ -474,7 +476,6 @@ async def cmd_view_teams(message: Message, bot: Optional[Bot] = None):
     if bot_obj is not None:
         try:
             from game_engine.scoreboard_image import ScoreboardImageGenerator
-            from bot.services.media_service import MediaService
             squad_bytes = await asyncio.to_thread(
                 ScoreboardImageGenerator.render_squads_card,
                 target_t["name"],
@@ -486,25 +487,28 @@ async def cmd_view_teams(message: Message, bot: Optional[Bot] = None):
                 target_t.get("max_balls", 36) // 6,
                 teams_data.get("toss"),
             )
-            await MediaService.send_generated_image(bot_obj, message.chat.id, squad_bytes, "squads.jpg", text)
+            await MediaService.send_generated_image(
+                bot_obj, message.chat.id, squad_bytes, "squads.jpg", text,
+                reply_to_message_id=getattr(message, "message_id", None),
+            )
             return
         except Exception as e:
             import logging
             logging.getLogger("host_handlers").warning(f"/teams squads image fallback: {e}")
-    await message.answer(text, parse_mode="HTML")
+    await reply_command(message, text, parse_mode="HTML")
 
 @router.message(Command("start_match"))
 async def cmd_host_start_match(message: Message, bot: Bot):
     t = await get_active_host_tournament(message)
     if not t:
-        await message.answer("⚠️ No active host tournament found where you are the host.")
+        await reply_command(message, "⚠️ No active host tournament found where you are the host.")
         return
 
     if not GameService.active_matches:
         await GameService.recover_active_matches()
     for m in GameService.active_matches.values():
         if m.group_chat_id == message.chat.id and m.status in (MatchStatus.IN_PROGRESS, MatchStatus.PAUSED, MatchStatus.INNINGS_BREAK):
-            await message.answer("⚠️ A match is already active in this group! Finish it or use /cancel first.")
+            await reply_command(message, "⚠️ A match is already active in this group! Finish it or use /cancel first.")
             return
 
     tid = t["tournament_id"]
@@ -515,7 +519,7 @@ async def cmd_host_start_match(message: Message, bot: Bot):
     team_b_name = HostTournamentService.get_team_name(teams_data, "Team B")
 
     if not team_a or not team_b:
-        await message.answer("⚠️ Both Team A and Team B must have at least 1 player registered! Use /add_a and /add_b first.")
+        await reply_command(message, "⚠️ Both Team A and Team B must have at least 1 player registered! Use /add_a and /add_b first.")
         return
 
     # Check if host passed specific players (e.g. /start_match @batsman @bowler)
@@ -708,31 +712,33 @@ async def _appoint_match_player(message: Message, bot: Bot, role: str):
             break
 
     if not target_match:
-        await message.answer("⚠️ No active or paused match found in this group.")
+        await reply_command(message, "⚠️ No active or paused match found in this group.")
         return
 
     user_id = message.from_user.id
     username = message.from_user.username or ""
     if not await _can_appoint_in_match(user_id, username, target_match):
-        await message.answer("🚫 Only the Tournament Host, a Team Captain, or a Bot Admin can appoint a new player!")
+        await reply_command(message, "🚫 Only the Tournament Host, a Team Captain, or a Bot Admin can appoint a new player!")
         return
 
     players = await resolve_player(message, message.text)
     if not players:
         picker_kb = await _build_appoint_picker_keyboard(target_match, role)
         if picker_kb:
-            await message.answer(
+            await reply_command(
+                message,
                 f"👇 <b>Tap a player to appoint as {role.upper()}:</b>",
                 reply_markup=picker_kb,
                 parse_mode="HTML"
             )
             return
-        await message.answer(f"Usage: <code>/appoint_{role} @username</code> (or reply to user's message)", parse_mode="HTML")
+        await reply_command(message, f"Usage: <code>/appoint_{role} @username</code> (or reply to user's message)", parse_mode="HTML")
         return
 
     new_uid, new_uname = players[0]
     await _apply_appointment(target_match, new_uid, new_uname, role, bot)
-    await message.answer(
+    await reply_command(
+        message,
         f"✅ <b>NEW {role.upper()} APPOINTED!</b>\n\n"
         f"👤 {format_user_tag(new_uid, new_uname)} is now the active {role}.\n"
         f"▶️ Match resumed!",
@@ -832,7 +838,7 @@ async def cmd_host(message: Message):
     user_id = message.from_user.id
     username = getattr(message.from_user, "username", None)
     if not await check_host_auth(user_id, username=username):
-        await message.answer("🚫 You are not registered as an authorized tournament host.")
+        await reply_command(message, "🚫 You are not registered as an authorized tournament host.")
         return
 
     tournaments = await db.load("tournaments")
@@ -845,7 +851,7 @@ async def cmd_host(message: Message):
     active_tid = selected["tournament_id"] if selected else ""
     keyboard = get_host_dashboard_keyboard(active_tid)
     text = _build_host_dashboard_text(message.from_user, selected, len(assigned))
-    await message.answer(text, reply_markup=keyboard, parse_mode="HTML")
+    await reply_command(message, text, reply_markup=keyboard, parse_mode="HTML")
 
 @router.message(Command("hosttournaments"))
 async def cmd_host_tournaments(message: Message):
@@ -854,7 +860,7 @@ async def cmd_host_tournaments(message: Message):
     user_id = message.from_user.id
     username = getattr(message.from_user, "username", None)
     if not await check_host_auth(user_id, username=username):
-        await message.answer("🚫 Unauthorized.")
+        await reply_command(message, "🚫 Unauthorized.")
         return
 
     tournaments = await db.load("tournaments")
@@ -870,7 +876,7 @@ async def cmd_host_tournaments(message: Message):
 
     if not found:
         text += "No tournaments assigned to you yet."
-    await message.answer(text, parse_mode="HTML")
+    await reply_command(message, text, parse_mode="HTML")
 
 @router.message(Command("hostplayers"))
 async def cmd_host_players(message: Message):
@@ -879,7 +885,7 @@ async def cmd_host_players(message: Message):
     user_id = message.from_user.id
     username = getattr(message.from_user, "username", None)
     if not await check_host_auth(user_id, username=username):
-        await message.answer("🚫 Unauthorized.")
+        await reply_command(message, "🚫 Unauthorized.")
         return
 
     tournaments = await db.load("tournaments")
@@ -893,11 +899,11 @@ async def cmd_host_players(message: Message):
                 break
 
     if not tid:
-        await message.answer("Usage: <code>/hostplayers &lt;tournament_id&gt;</code>", parse_mode="HTML")
+        await reply_command(message, "Usage: <code>/hostplayers &lt;tournament_id&gt;</code>", parse_mode="HTML")
         return
 
     if not await check_host_auth(user_id, tid, username=username):
-        await message.answer("🚫 You are not authorized to view players for this tournament.")
+        await reply_command(message, "🚫 You are not authorized to view players for this tournament.")
         return
 
     parts = await TournamentService.get_tournament_participants(tid)
@@ -908,7 +914,7 @@ async def cmd_host_players(message: Message):
         for idx, p in enumerate(parts, 1):
             uname = html.escape(str(p.get("username") or p["user_id"]))
             text += f"{idx}. @{uname} (ID: <code>{p['user_id']}</code>)\n"
-    await message.answer(text, parse_mode="HTML")
+    await reply_command(message, text, parse_mode="HTML")
 
 @router.message(Command("hostmatches"))
 async def cmd_host_matches(message: Message):
@@ -917,10 +923,10 @@ async def cmd_host_matches(message: Message):
     user_id = message.from_user.id
     username = getattr(message.from_user, "username", None)
     if not await check_host_auth(user_id, username=username):
-        await message.answer("🚫 Unauthorized.")
+        await reply_command(message, "🚫 Unauthorized.")
         return
 
-    matches = await db.load("matches")
+    matches = await db.load_all_matches()
     text = f"⚔️ <b>MATCHES OVERVIEW</b>\n\n"
     count = 0
     for mid, m in reversed(list(matches.items())):
@@ -934,7 +940,7 @@ async def cmd_host_matches(message: Message):
 
     if count == 0:
         text += "No matches recorded yet."
-    await message.answer(text, parse_mode="HTML")
+    await reply_command(message, text, parse_mode="HTML")
 
 @router.message(Command("hostannounce"))
 async def cmd_host_announce(message: Message, bot: Bot):
@@ -943,33 +949,33 @@ async def cmd_host_announce(message: Message, bot: Bot):
     user_id = message.from_user.id
     username = getattr(message.from_user, "username", None)
     if not await check_host_auth(user_id, username=username):
-        await message.answer("🚫 Unauthorized.")
+        await reply_command(message, "🚫 Unauthorized.")
         return
 
     args = (message.text or "").split(maxsplit=2)
     if len(args) < 3:
-        await message.answer("Usage: <code>/hostannounce &lt;tournament_id&gt; &lt;announcement text&gt;</code>", parse_mode="HTML")
+        await reply_command(message, "Usage: <code>/hostannounce &lt;tournament_id&gt; &lt;announcement text&gt;</code>", parse_mode="HTML")
         return
 
     tid = args[1]
     announcement = args[2]
 
     if not await check_host_auth(user_id, tid, username=username):
-        await message.answer("🚫 You are not authorized to manage this tournament.")
+        await reply_command(message, "🚫 You are not authorized to manage this tournament.")
         return
 
     tournaments = await db.load("tournaments")
     t = tournaments.get(tid)
     if not t or not t.get("group_chat_id"):
-        await message.answer("Tournament or group not found.")
+        await reply_command(message, "Tournament or group not found.")
         return
 
     text = f"📢 <b>HOST ANNOUNCEMENT</b>\n\n🏆 <b>{html.escape(str(t.get('name', tid)))}</b>\n\n{html.escape(announcement)}"
     try:
         await bot.send_message(chat_id=t["group_chat_id"], text=text, parse_mode="HTML")
-        await message.answer("✅ Announcement broadcasted to tournament group successfully.")
+        await reply_command(message, "✅ Announcement broadcasted to tournament group successfully.")
     except Exception as e:
-        await message.answer(f"Failed to send to group: {e}")
+        await reply_command(message, f"Failed to send to group: {e}")
 
 # HOST CALLBACK DISPATCHER
 @router.callback_query(F.data.startswith("host:"))
@@ -1278,7 +1284,7 @@ async def on_host_callback(callback: CallbackQuery, bot: Bot):
         if not tid:
             await callback.answer("No tournament selected.", show_alert=True)
             return
-        matches = await db.load("matches")
+        matches = await db.load_all_matches()
         t_matches = [m for m in reversed(list(matches.values())) if m.get("tournament_id") == tid][:10]
         if not t_matches:
             await callback.answer("No matches recorded for this tournament yet.", show_alert=True)
@@ -1297,7 +1303,7 @@ async def on_host_callback(callback: CallbackQuery, bot: Bot):
         if not tid or tid not in tournaments:
             await callback.answer("Tournament not found.", show_alert=True)
             return
-        matches = await db.load("matches")
+        matches = await db.load_all_matches()
         winner_m = None
         for m in reversed(list(matches.values())):
             if m.get("tournament_id") == tid and m.get("status") == MatchStatus.COMPLETED.value and m.get("winner_id"):

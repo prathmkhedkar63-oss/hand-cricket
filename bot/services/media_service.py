@@ -6,7 +6,7 @@ import random
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from aiogram import Bot
 from aiogram.types import Message, FSInputFile, BufferedInputFile
 
@@ -26,16 +26,64 @@ class MediaService:
     _video_path_cache: Dict[str, Optional[Path]] = {}
     _hydrated_bot_id: Optional[int] = None
     _bg_persist_tasks: set = set()
-    _avatar_cache: "OrderedDict[int, Tuple[float, bytes]]" = OrderedDict()
-    MAX_AVATAR_CACHE: int = 24
+    _avatar_cache: "OrderedDict[int, Tuple[float, Optional[bytes]]]" = OrderedDict()
+    MAX_AVATAR_CACHE: int = 32
     AVATAR_TTL_SECONDS: int = 900  # 15 minutes
+    NEGATIVE_AVATAR_TTL_SECONDS: int = 300  # 5 minutes
+    _dm_verified: "OrderedDict[Tuple[int, int], float]" = OrderedDict()
+    MAX_DM_VERIFIED: int = 256
+    DM_VERIFIED_TTL_SECONDS: int = 900  # 15 minutes
+
+    @classmethod
+    def mark_dm_verified(cls, bot: Any, user_id: int) -> None:
+        """Record that `bot` can message `user_id` privately without re-probing via send_chat_action."""
+        if bot is None or not user_id:
+            return
+        from time import monotonic
+
+        key = (id(bot), int(user_id))
+        cls._dm_verified[key] = monotonic()
+        cls._dm_verified.move_to_end(key)
+        while len(cls._dm_verified) > cls.MAX_DM_VERIFIED:
+            cls._dm_verified.popitem(last=False)
+
+    @classmethod
+    def invalidate_dm_verified(cls, bot: Any, user_id: int) -> None:
+        """Drop cached DM verification when a private delivery fails."""
+        if bot is None or not user_id:
+            return
+        cls._dm_verified.pop((id(bot), int(user_id)), None)
+
+    @classmethod
+    async def ensure_dm_open(cls, bot: Any, user_id: int) -> bool:
+        """Verify DM access for `(id(bot), user_id)` using short-lived in-memory cache."""
+        if bot is None or not user_id:
+            return False
+        from time import monotonic
+
+        now = monotonic()
+        key = (id(bot), int(user_id))
+        cached_ts = cls._dm_verified.get(key)
+        if cached_ts is not None and (now - cached_ts) < cls.DM_VERIFIED_TTL_SECONDS:
+            cls._dm_verified.move_to_end(key)
+            return True
+        try:
+            await bot.send_chat_action(chat_id=user_id, action="typing")
+        except Exception:
+            cls._dm_verified.pop(key, None)
+            return False
+        cls.mark_dm_verified(bot, user_id)
+        return True
 
     @classmethod
     def prune_caches(cls, force_gc: bool = False) -> int:
         """Evicts expired/excess cached avatar thumbnails and optionally runs gc.collect()."""
         now = time.time()
         removed = 0
-        expired = [uid for uid, (ts, _) in cls._avatar_cache.items() if now - ts > cls.AVATAR_TTL_SECONDS]
+        expired = [
+            uid for uid, (ts, raw_bytes) in cls._avatar_cache.items()
+            if now - ts > (cls.AVATAR_TTL_SECONDS if raw_bytes is not None else cls.NEGATIVE_AVATAR_TTL_SECONDS)
+        ]
         for uid in expired:
             cls._avatar_cache.pop(uid, None)
             removed += 1
@@ -44,6 +92,17 @@ class MediaService:
             removed += 1
         if len(cls._file_id_cache) > 256:
             cls._file_id_cache.clear()
+        if cls._dm_verified:
+            from time import monotonic
+
+            dm_cutoff = monotonic() - cls.DM_VERIFIED_TTL_SECONDS
+            stale_dm = [k for k, ts in cls._dm_verified.items() if ts <= dm_cutoff]
+            for k in stale_dm:
+                cls._dm_verified.pop(k, None)
+                removed += 1
+            while len(cls._dm_verified) > cls.MAX_DM_VERIFIED:
+                cls._dm_verified.popitem(last=False)
+                removed += 1
         if len(cls._video_file_id_cache) > 256:
             cls._video_file_id_cache.clear()
         if force_gc or removed > 0:
@@ -126,7 +185,8 @@ class MediaService:
         cached = cls._avatar_cache.get(user_id)
         if cached is not None:
             ts, raw_bytes = cached
-            if now - ts <= cls.AVATAR_TTL_SECONDS:
+            ttl = cls.AVATAR_TTL_SECONDS if raw_bytes is not None else cls.NEGATIVE_AVATAR_TTL_SECONDS
+            if now - ts <= ttl:
                 cls._avatar_cache.move_to_end(user_id)
                 return raw_bytes
             cls._avatar_cache.pop(user_id, None)
@@ -135,6 +195,10 @@ class MediaService:
             photos = await bot.get_user_profile_photos(user_id=user_id, limit=1)
             photo_sets = getattr(photos, "photos", None) or []
             if not photo_sets or not photo_sets[0]:
+                cls._avatar_cache[user_id] = (now, None)
+                cls._avatar_cache.move_to_end(user_id)
+                while len(cls._avatar_cache) > cls.MAX_AVATAR_CACHE:
+                    cls._avatar_cache.popitem(last=False)
                 return None
             # Smallest resolution variant keeps bandwidth and memory tiny
             smallest = photo_sets[0][0]
@@ -190,6 +254,12 @@ class MediaService:
         "match_over": ["win.mp4"],
     }
 
+    @staticmethod
+    def _reply_kwargs(reply_to_message_id: Optional[int]) -> Dict[str, Any]:
+        if isinstance(reply_to_message_id, int) and reply_to_message_id > 0:
+            return {"reply_to_message_id": reply_to_message_id, "allow_sending_without_reply": True}
+        return {}
+
     @classmethod
     async def send_with_image(
         cls,
@@ -197,7 +267,8 @@ class MediaService:
         chat_id: int,
         image_key: str,
         caption: str,
-        reply_markup=None
+        reply_markup=None,
+        reply_to_message_id: Optional[int] = None,
     ) -> Optional[Message]:
         """
         Sends an image + caption to a chat using cached file_id when available.
@@ -207,6 +278,7 @@ class MediaService:
         img_path = cls.IMAGES.get(image_key)
         cached_id = cls._file_id_cache.get(image_key)
         has_file = bool(img_path and img_path.exists())
+        rkw = cls._reply_kwargs(reply_to_message_id)
 
         if cached_id or has_file:
             safe_cap, overflow = cls._safe_html_caption(caption)
@@ -218,7 +290,8 @@ class MediaService:
                         photo=photo,
                         caption=safe_cap,
                         reply_markup=reply_markup if not overflow else None,
-                        parse_mode="HTML"
+                        parse_mode="HTML",
+                        **rkw,
                     )
                     if not isinstance(photo, str) and getattr(msg, "photo", None):
                         fid = getattr(msg.photo[-1], "file_id", None)
@@ -240,7 +313,8 @@ class MediaService:
             chat_id=chat_id,
             text=caption,
             reply_markup=reply_markup,
-            parse_mode="HTML"
+            parse_mode="HTML",
+            **rkw,
         )
 
     @staticmethod
@@ -278,13 +352,15 @@ class MediaService:
         image_bytes: bytes,
         filename: str,
         caption: str,
-        reply_markup=None
+        reply_markup=None,
+        reply_to_message_id: Optional[int] = None,
     ) -> Optional[Message]:
         """
         Delivers an in-memory generated JPEG directly to Telegram without storing it
         on disk or in the database. Falls back to plain text if send_photo fails.
         """
         safe_cap, overflow = cls._safe_html_caption(caption)
+        rkw = cls._reply_kwargs(reply_to_message_id)
         try:
             photo = BufferedInputFile(image_bytes, filename=filename)
             msg = await bot.send_photo(
@@ -292,7 +368,8 @@ class MediaService:
                 photo=photo,
                 caption=safe_cap,
                 reply_markup=reply_markup if not overflow else None,
-                parse_mode="HTML"
+                parse_mode="HTML",
+                **rkw,
             )
             if overflow:
                 try:
@@ -300,7 +377,7 @@ class MediaService:
                         chat_id=chat_id,
                         text=overflow,
                         reply_markup=reply_markup,
-                        parse_mode="HTML"
+                        parse_mode="HTML",
                     )
                 except Exception as ov_err:
                     logger.warning(f"Overflow caption send error ({filename}): {ov_err}")
@@ -311,7 +388,8 @@ class MediaService:
                 chat_id=chat_id,
                 text=caption,
                 reply_markup=reply_markup,
-                parse_mode="HTML"
+                parse_mode="HTML",
+                **rkw,
             )
 
     @classmethod
@@ -333,7 +411,8 @@ class MediaService:
         chat_id: int,
         video_key: str,
         caption: str,
-        reply_markup=None
+        reply_markup=None,
+        reply_to_message_id: Optional[int] = None,
     ) -> Optional[Message]:
         """
         Sends an MP4 clip (randomly choosing among variants like 6.mp4 / 6(1).mp4)
@@ -341,6 +420,7 @@ class MediaService:
         Caches Telegram file_id per filename for zero-bandwidth reuse.
         """
         await cls._ensure_file_ids_hydrated(bot)
+        rkw = cls._reply_kwargs(reply_to_message_id)
         candidates = cls.VIDEOS.get(video_key, [])
         available = [
             (name, None if name in cls._video_file_id_cache else cls._resolve_video_path(name))
@@ -364,6 +444,7 @@ class MediaService:
                             "caption": safe_cap,
                             "reply_markup": reply_markup,
                             "parse_mode": "HTML",
+                            **rkw,
                         }
                         if sender == "send_animation":
                             kwargs["animation"] = media
@@ -387,5 +468,15 @@ class MediaService:
             chat_id=chat_id,
             text=caption,
             reply_markup=reply_markup,
-            parse_mode="HTML"
+            parse_mode="HTML",
+            **rkw,
         )
+
+
+async def reply_command(message: Message, text: str, **kwargs):
+    """Replies directly to the user who issued a command, falling back cleanly if deleted or mocked."""
+    mid = getattr(message, "message_id", None)
+    if isinstance(mid, int) and mid > 0:
+        kwargs.setdefault("reply_to_message_id", mid)
+        kwargs.setdefault("allow_sending_without_reply", True)
+    return await message.answer(text, **kwargs)
