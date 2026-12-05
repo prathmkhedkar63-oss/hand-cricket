@@ -311,9 +311,13 @@ class GameService:
                     f"🏏 Bat: {bat_tag} • 🎯 Bowl: {bowl_tag}"
                 )
                 try:
-                    await MediaService.send_video_or_animation(bot, match.group_chat_id, "batters_enter", break_text)
+                    await cls._send_chase_target_card(bot, match, break_text)
+                    await MediaService.send_video_or_animation(bot, match.group_chat_id, "batters_enter", "🏏 <b>2nd Innings Begins!</b>")
                 except Exception:
-                    pass
+                    try:
+                        await MediaService.send_video_or_animation(bot, match.group_chat_id, "batters_enter", break_text)
+                    except Exception:
+                        pass
 
             # Continue turn
             if role == "batsman" and not res["dismissed"]:
@@ -326,6 +330,24 @@ class GameService:
             pass
         except Exception as e:
             logger.error(f"Error in turn timer worker for {match_id}: {e}")
+
+    @classmethod
+    async def _send_chase_target_card(cls, bot: Bot, match: MatchState, caption: str) -> Optional[Message]:
+        """Renders & sends the 720p Innings Break / Chase Target card with cached avatars."""
+        from game_engine.scoreboard_image import ScoreboardImageGenerator
+        def_id = match.first_innings.batsman_id if match.first_innings else 0
+        av_def, av_ch = await asyncio.gather(
+            MediaService.get_user_avatar_bytes(bot, def_id),
+            MediaService.get_user_avatar_bytes(bot, match.current_batsman_id),
+        )
+        chase_bytes = await asyncio.to_thread(
+            ScoreboardImageGenerator.render_chase_target_card,
+            match,
+            {def_id: av_def, match.current_batsman_id: av_ch},
+        )
+        return await MediaService.send_generated_image(
+            bot, match.group_chat_id, chase_bytes, "chase_target.jpg", caption
+        )
 
     @classmethod
     async def _refresh_group_scoreboard(cls, match: MatchState, bot: Bot):
@@ -422,24 +444,35 @@ class GameService:
             MediaService.get_user_avatar_bytes(bot, match.player2_id),
         )
 
-        # 1. Send single clean VS Match Start graphic + caption (zero Ball-0 scorecard spam)
+        # 1. Send clean AI Arena / VS Match Start graphic + caption (zero Ball-0 scorecard spam)
         try:
             from game_engine.scoreboard_image import ScoreboardImageGenerator
             p1_clean = match.player1_username.lstrip("@")
             p2_clean = match.player2_username.lstrip("@")
             bat_clean = match.current_batsman_username.lstrip("@")
             bowl_clean = match.current_bowler_username.lstrip("@")
-            vs_bytes = await asyncio.to_thread(
-                ScoreboardImageGenerator.render_versus_card,
-                match,
-                {match.player1_id: av1, match.player2_id: av2},
-            )
+            is_bot_match = (match.player1_id < 0 or match.player2_id < 0)
+            if is_bot_match:
+                human_av = av2 if match.player1_id < 0 else av1
+                start_bytes = await asyncio.to_thread(
+                    ScoreboardImageGenerator.render_bot_challenge_card,
+                    match,
+                    human_av,
+                )
+                start_fname = "bot_challenge.jpg"
+            else:
+                start_bytes = await asyncio.to_thread(
+                    ScoreboardImageGenerator.render_versus_card,
+                    match,
+                    {match.player1_id: av1, match.player2_id: av2},
+                )
+                start_fname = "match_vs.jpg"
             vs_caption = (
                 f"⚔️ <b>{match.team1_name or p1_clean}</b> vs <b>{match.team2_name or p2_clean}</b> ({match.round_name})\n"
                 f"🏏 Batting 1st: <b>{bat_clean}</b> • 🎯 Bowling 1st: <b>{bowl_clean}</b>\n"
                 f"<i>Use /score anytime for the live card.</i>"
             )
-            await MediaService.send_generated_image(bot, group_chat_id, vs_bytes, "match_vs.jpg", vs_caption)
+            await MediaService.send_generated_image(bot, group_chat_id, start_bytes, start_fname, vs_caption)
         except Exception as e:
             logger.warning(f"VS match start image fallback: {e}")
 
@@ -795,7 +828,7 @@ class GameService:
                             bot, match.group_chat_id, over_bytes, "over_summary.jpg", over_cap
                         )
                     else:
-                        new_sb = await bot.send_message(chat_id=match.group_chat_id, text=sb_text, parse_mode="HTML")
+                        new_sb = await cls._send_chase_target_card(bot, match, sb_text)
                     if new_sb and isinstance(getattr(new_sb, "message_id", None), int):
                         match.group_scoreboard_msg_id = new_sb.message_id
                         await cls.save_match(match, flush_disk=False)
@@ -818,23 +851,38 @@ class GameService:
 
         # 3. Auto Super Over on Tie!
         if match.status == MatchStatus.TIED and not match.is_super_over:
+            pre1, pre2 = match.first_innings, match.second_innings
+            tied_summary = f"{pre1.runs}/{pre1.wickets} vs {pre2.runs}/{pre2.wickets}" if (pre1 and pre2) else None
             if GameEngine.start_super_over(match):
                 await cls.save_match(match)
                 if match.group_chat_id:
+                    bat_tag = format_user_tag(match.current_batsman_id, match.current_batsman_username)
+                    bowl_tag = format_user_tag(match.current_bowler_id, match.current_bowler_username)
+                    so_text = (
+                        f"🔥 <b>MATCH TIED — SUPER OVER!</b>\n"
+                        f"⚔️ 1 Over (6 Balls) per side\n"
+                        f"🏏 Bat 1st: {bat_tag} • 🎯 Bowl 1st: {bowl_tag}"
+                    )
                     try:
-                        bat_tag = format_user_tag(match.current_batsman_id, match.current_batsman_username)
-                        bowl_tag = format_user_tag(match.current_bowler_id, match.current_bowler_username)
-                        await bot.send_message(
-                            chat_id=match.group_chat_id,
-                            text=(
-                                f"🔥 <b>MATCH TIED — SUPER OVER!</b>\n"
-                                f"⚔️ 1 Over (6 Balls) per side\n"
-                                f"🏏 Bat 1st: {bat_tag} • 🎯 Bowl 1st: {bowl_tag}"
-                            ),
-                            parse_mode="HTML"
+                        from game_engine.scoreboard_image import ScoreboardImageGenerator
+                        av_b1, av_b2 = await asyncio.gather(
+                            MediaService.get_user_avatar_bytes(bot, match.current_batsman_id),
+                            MediaService.get_user_avatar_bytes(bot, match.current_bowler_id),
+                        )
+                        so_bytes = await asyncio.to_thread(
+                            ScoreboardImageGenerator.render_super_over_card,
+                            match,
+                            tied_summary,
+                            {match.current_batsman_id: av_b1, match.current_bowler_id: av_b2},
+                        )
+                        await MediaService.send_generated_image(
+                            bot, match.group_chat_id, so_bytes, "super_over.jpg", so_text
                         )
                     except Exception:
-                        pass
+                        try:
+                            await bot.send_message(chat_id=match.group_chat_id, text=so_text, parse_mode="HTML")
+                        except Exception:
+                            pass
                 await cls.prompt_bowler(match, bot)
                 return True, "Super Over started!"
 

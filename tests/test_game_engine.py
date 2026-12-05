@@ -598,7 +598,13 @@ async def test_broadcast_image_cards_avatar_cache_and_cleanup():
         [{"user_id": 101, "username": "Alpha", "matches_won": 12}],
         lambda p: f"{p['matches_won']} Wins",
     )
-    for jpg in (vs_jpg, match_jpg, squads_jpg, champ_jpg, ms_jpg, podium_jpg):
+    chase_jpg = ScoreboardImageGenerator.render_chase_target_card(m_vs, {101: av_bytes, 202: av_bytes})
+    so_jpg = ScoreboardImageGenerator.render_super_over_card(m_vs, "21/0 vs 21/0", {101: av_bytes, 202: av_bytes})
+    bot_jpg = ScoreboardImageGenerator.render_bot_challenge_card(
+        GameEngine.create_match("bot_tst", 101, "Alpha", -999999, "JPLBot", max_balls=12),
+        av_bytes,
+    )
+    for jpg in (vs_jpg, match_jpg, squads_jpg, champ_jpg, ms_jpg, podium_jpg, chase_jpg, so_jpg, bot_jpg):
         assert jpg.startswith(b"\xff\xd8\xff")
         assert len(jpg) < 220 * 1024
 

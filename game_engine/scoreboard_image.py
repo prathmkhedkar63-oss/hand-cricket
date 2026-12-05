@@ -131,22 +131,43 @@ def _format_overs(balls: int) -> str:
     return f"{balls // 6}.{balls % 6}"
 
 
+def _fit_label(text: str, limit: int) -> str:
+    """Truncates sanitized labels at clean word boundaries without ugly mid-word slicing."""
+    clean = _clean_pillow_text(text)
+    if len(clean) <= limit or limit < 4:
+        return clean[:max(1, limit)]
+    cut = clean[: limit - 3].rstrip(" -|•,:")
+    if " " in cut:
+        ws = cut.rsplit(" ", 1)[0]
+        if len(ws) >= max(4, int(limit * 0.55)):
+            cut = ws.rstrip(" -|•,:")
+    return (cut or clean[: limit - 3]) + "..."
+
+
 def _clean_name(name: str, limit: int = 16) -> str:
     clean = _clean_pillow_text((name or "Player").lstrip("@")) or "Player"
     return clean[:limit] + ("..." if len(clean) > limit else "")
 
 
-def _to_jpeg_bytes(img: Image.Image, quality: int = 88) -> bytes:
+def _to_jpeg_bytes(img: Image.Image, quality: int = 88, max_kb: int = 165) -> bytes:
     """Encode 720p image cleanly with 4:4:4 subsampling for sharp text & 3D glass highlights."""
     rgb = img.convert("RGB")
     try:
         with io.BytesIO() as buf:
             rgb.save(buf, format="JPEG", quality=quality, subsampling=0, optimize=False)
             data = buf.getvalue()
-        if len(data) > 165 * 1024 and quality > 80:
+        limit = max_kb * 1024
+        if len(data) > limit and quality > 80:
             with io.BytesIO() as buf2:
-                rgb.save(buf2, format="JPEG", quality=80, subsampling=1, optimize=False)
+                rgb.save(buf2, format="JPEG", quality=82, subsampling=1, optimize=(max_kb < 80))
                 data = buf2.getvalue()
+        if len(data) > limit:
+            for q in (74, 68, 62):
+                with io.BytesIO() as buf3:
+                    rgb.save(buf3, format="JPEG", quality=q, subsampling=2, optimize=True)
+                    data = buf3.getvalue()
+                if len(data) <= limit:
+                    break
         return data
     finally:
         rgb.close()
@@ -735,6 +756,82 @@ def _draw_3d_coin(base_img: Image.Image, center_x: int, top_y: int, outcome: str
         patch.close()
 
 
+def _draw_ai_crest(base_img: Image.Image, cx: int, cy: int, radius: int = 42) -> None:
+    """Draws a crisp HiDPI 3D cyber-cyan holographic AI visor shield emblem."""
+    ui_s = base_img.info.get("ui_scale", 1.0)
+    r_p = max(16, round(radius * ui_s))
+    pad_p = round(10 * ui_s)
+    pr = r_p + pad_p
+    ss = 2
+    box = pr * 2 * ss
+    patch = Image.new("RGBA", (box, box), (0, 0, 0, 0))
+    try:
+        d = ImageDraw.Draw(patch)
+        m = box // 2
+        r2 = r_p * ss
+        sh = round(4 * ui_s * ss)
+        d.ellipse([m - r2 - 4, m - r2 + sh, m + r2 + 4, m + r2 + sh], fill=(2, 6, 16, 160))
+        d.ellipse([m - r2 - 8, m - r2 - 8, m + r2 + 8, m + r2 + 8], fill=(34, 211, 238, 60))
+        d.ellipse([m - r2, m - r2, m + r2, m + r2], fill=(10, 22, 46, 255), outline=(56, 232, 248, 255), width=max(3, round(3 * ui_s)))
+        # Top curved cyber dome highlight
+        d.pieslice([m - r2 + 6, m - r2 + 5, m + r2 - 6, m + r2 // 3], 185, 355, fill=(28, 56, 98, 255))
+        # Glowing AI visor strip + twin cyan optics
+        vw, vh = round(r2 * 1.18), round(r2 * 0.42)
+        d.rounded_rectangle([m - vw // 2, m - vh // 2 + 2, m + vw // 2, m + vh // 2 + 2], radius=max(6, vh // 2), fill=(6, 12, 28, 255), outline=(34, 211, 238, 255), width=max(2, round(2 * ui_s)))
+        eye_r = max(5, round(vh * 0.30))
+        eye_dx = round(vw * 0.25)
+        for ex in (m - eye_dx, m + eye_dx):
+            d.ellipse([ex - eye_r - 4, m - eye_r - 2, ex + eye_r + 4, m + eye_r + 6], fill=(34, 211, 238, 95))
+            d.ellipse([ex - eye_r, m - eye_r + 2, ex + eye_r, m + eye_r + 2], fill=(125, 249, 255, 255))
+        # Neural crown node
+        d.line([(m, m - r2 + 4), (m, m - vh // 2 - 4)], fill=(56, 232, 248, 240), width=max(2, round(2 * ui_s)))
+        d.ellipse([m - 6, m - r2 + 6, m + 6, m - r2 + 18], fill=(250, 204, 21, 255))
+        down = patch.resize((pr * 2, pr * 2), Image.Resampling.LANCZOS)
+        try:
+            base_img.alpha_composite(down, dest=(round(cx * ui_s) - pr, round(cy * ui_s) - pr))
+        finally:
+            down.close()
+    finally:
+        patch.close()
+
+
+def _draw_wickets_icon(base_img: Image.Image, cx: int, cy: int, scale_px: int = 34, color: Tuple[int, int, int] = (248, 113, 113)) -> None:
+    """Draws HiDPI 3D shattered cricket stumps with flying tumbling bails."""
+    ui_s = base_img.info.get("ui_scale", 1.0)
+    phys = max(20, round(scale_px * ui_s))
+    box = phys * 4
+    patch = Image.new("RGBA", (box, box), (0, 0, 0, 0))
+    try:
+        d = ImageDraw.Draw(patch)
+        m = box // 2
+        stump_h = round(phys * 1.45)
+        stump_w = max(5, round(phys * 0.17))
+        gap = round(phys * 0.34)
+        top_y = m - stump_h // 2 + round(phys * 0.15)
+        bot_y = top_y + stump_h
+        # Soft ground shadow
+        d.ellipse([m - gap - stump_w * 2, bot_y - 4, m + gap + stump_w * 2, bot_y + 10], fill=(2, 6, 16, 155))
+        # 3 upright/tilted 3D stumps
+        for idx, offset in enumerate((-gap, 0, gap)):
+            tilt = -6 if idx == 0 else (10 if idx == 2 else 0)
+            x0, x1 = m + offset - stump_w // 2, m + offset + stump_w // 2
+            d.polygon(
+                [(x0 + tilt, top_y), (x1 + tilt, top_y), (x1, bot_y), (x0, bot_y)],
+                fill=(*color, 252),
+                outline=(*_tint_rgb(color, 0.55), 255),
+            )
+        # Flying crimson-gold bails at top
+        for bx, by, ang_dy in ((m - gap // 2 - 4, top_y - 16, -8), (m + gap // 2 + 8, top_y - 22, 10)):
+            d.line([(bx - 12, by), (bx + 12, by + ang_dy)], fill=(253, 224, 71, 255), width=max(4, stump_w))
+        down = patch.resize((phys * 2, phys * 2), Image.Resampling.LANCZOS)
+        try:
+            base_img.alpha_composite(down, dest=(round(cx * ui_s) - phys, round(cy * ui_s) - phys))
+        finally:
+            down.close()
+    finally:
+        patch.close()
+
+
 def _over_highlight(innings: InningsState, match: Optional[MatchState] = None) -> Tuple[str, str]:
     if match and match.is_solo_rotation:
         last_over = match.solo_over_recent_balls[-6:]
@@ -824,6 +921,27 @@ _HD_LANDSCAPE_SCALE = 1.6  # 800 logical -> 1280px native 720p HD width
 _HD_PORTRAIT_SCALE = 1.4   # 600x780 logical -> 840x1092 native HD portrait
 
 
+def _draw_center_medallion(
+    draw: _ScaledDraw,
+    cx: int,
+    cy: int,
+    label: str,
+    ring_col: Tuple[int, int, int] = (250, 204, 21),
+    font_size: int = 32,
+    y_top: int = 82,
+    y_bot: int = 282,
+    r: int = 42,
+) -> None:
+    """Draws a 3D glowing central glass orb & energy divider for split clash cards."""
+    draw.line([(cx, y_top), (cx, cy - r - 6)], fill=ring_col, width=2)
+    draw.line([(cx, cy + r + 6), (cx, y_bot)], fill=ring_col, width=2)
+    draw.ellipse([cx - r, cy - r + 5, cx + r, cy + r + 5], fill=(2, 5, 14, 165))
+    draw.ellipse([cx - r - 6, cy - r - 6, cx + r + 6, cy + r + 6], outline=(*ring_col, 92), width=2)
+    draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(16, 20, 38, 232), outline=ring_col, width=3)
+    draw.ellipse([cx - r + 9, cy - r + 4, cx + r - 9, cy - 6], fill=(38, 48, 82, 232))
+    _draw_text(draw, (cx, cy), label, font=draw.font(font_size, bold=True), fill=ring_col, anchor="mm")
+
+
 class ScoreboardImageGenerator:
     """Renders native 720p 3D iPhone Liquid Glass broadcast JPEGs over multi-theme templates."""
 
@@ -865,7 +983,7 @@ class ScoreboardImageGenerator:
 
         over_num = max(1, match.solo_completed_overs if match.is_solo_rotation else (innings.balls // 6))
         inn_team = match.team1_name if innings.innings_num == 1 else match.team2_name
-        inn_label = f"{inn_team.upper()} | INN {innings.innings_num}" if inn_team else f"INN {innings.innings_num}"
+        inn_label = f"{_fit_label(inn_team.upper(), 16)} | INN {innings.innings_num}" if inn_team else f"INN {innings.innings_num}"
         default_hdr = f"OVER {over_num} | SOLO" if match.is_solo_rotation else f"OVER {over_num} | {inn_label}"
         _draw_header(img, draw, W, "JPL CRICKET", title_override or default_hdr, accent=accent, live_dot=True)
 
@@ -895,7 +1013,7 @@ class ScoreboardImageGenerator:
             proj_txt = f"  •  PROJ {proj}" if proj > 0 else ""
             _draw_text(draw, (44, 162), f"4s: {innings.fours}  •  6s: {innings.sixes}{proj_txt}", font=f_small, fill=(180, 204, 236))
 
-        _draw_card_box(img, [24, 214, W - 24, 272], radius=12, fill=(10, 14, 26), outline=(76, 98, 142), width=1, shadow=False, alpha=198)
+        _draw_card_box(img, [24, 214, W - 24, 272], radius=12, fill=(10, 14, 26), outline=(76, 98, 142), width=1, shadow=False, alpha=145)
         _draw_text(draw, (40, 233), "THIS OVER:", font=f_bold, fill=(210, 224, 245))
         _draw_ball_strip(img, 175, 243, last_balls)
 
@@ -972,11 +1090,11 @@ class ScoreboardImageGenerator:
                     _draw_text(draw, (x1 + 16, y1 + 70), "N/A", font=f_sub, fill=(155, 170, 195))
             y_cursor += 180
         else:
-            t1_tag = f"{match.team1_name.upper()} | 1ST INN" if match.team1_name else "1ST INNINGS"
-            t2_tag = f"{match.team2_name.upper()} | 2ND INN" if match.team2_name else "2ND INNINGS"
+            t1_tag = f"{_fit_label(match.team1_name.upper(), 11)} | 1ST" if match.team1_name else "1ST INNINGS"
+            t2_tag = f"{_fit_label(match.team2_name.upper(), 11)} | 2ND" if match.team2_name else "2ND INNINGS"
             boxes = [
-                (24, y_cursor, 388, y_cursor + 164, t1_tag[:22], match.first_innings, (248, 113, 113)),
-                (412, y_cursor, W - 24, y_cursor + 164, t2_tag[:22], match.second_innings, (251, 191, 36)),
+                (24, y_cursor, 388, y_cursor + 164, t1_tag, match.first_innings, (248, 113, 113)),
+                (412, y_cursor, W - 24, y_cursor + 164, t2_tag, match.second_innings, (251, 191, 36)),
             ]
             for x1, y1, x2, y2, tag, inn, team_stripe in boxes:
                 is_win = bool(inn and match.winner_id and inn.batsman_id == match.winner_id)
@@ -984,7 +1102,7 @@ class ScoreboardImageGenerator:
                 draw.rounded_rectangle([x1 + 4, y1 + 16, x1 + 9, y2 - 16], radius=3, fill=team_stripe)
                 _draw_badge_pill(
                     draw, x1 + 20, y1 + 12,
-                    f"WINNER | {tag}" if is_win else tag,
+                    f"WIN | {tag}" if is_win else tag,
                     fill=(250, 204, 21) if is_win else (44, 52, 82),
                     text_fill=(15, 20, 35) if is_win else (230, 238, 250),
                     font_size=11,
@@ -1036,31 +1154,24 @@ class ScoreboardImageGenerator:
         f_brand = draw.font(17, bold=True)
         f_title = draw.font(22, bold=True)
         f_sub = draw.font(16, bold=False)
-        f_vs = draw.font(32, bold=True)
 
-        _draw_header(img, draw, W, "JPL CRICKET", f"MATCHDAY | {match.round_name.upper()}"[:30], accent=(250, 204, 21))
+        _draw_header(img, draw, W, "JPL CRICKET", _fit_label(f"MATCHDAY | {match.round_name.upper()}", 30), accent=(250, 204, 21))
 
         p1 = _clean_name(match.team1_name or match.player1_username, 18)
         p2 = _clean_name(match.team2_name or match.player2_username, 18)
         _draw_card_box(img, [24, 74, 344, 290], radius=16, fill=(18, 10, 20), outline=(248, 113, 113), width=2)
         _draw_card_box(img, [456, 74, W - 24, 290], radius=16, fill=(10, 16, 32), outline=(56, 189, 248), width=2)
 
+        p1_is_bat = (match.current_batsman_id == match.player1_id)
         _draw_avatar_circle(img, draw, 184, 144, 42, p1, avatars.get(match.player1_id), ring_color=(248, 113, 113))
         _draw_text(draw, (184, 212), p1, font=f_title, fill=(255, 255, 255), anchor="mm")
-        _draw_text(draw, (184, 248), f"BAT 1ST: {_clean_name(match.current_batsman_username, 14)}", font=f_sub, fill=(134, 239, 172), anchor="mm")
+        _draw_text(draw, (184, 248), f"{'BAT 1ST' if p1_is_bat else 'BOWL 1ST'}: {_clean_name(match.player1_username, 14)}", font=f_sub, fill=(134, 239, 172) if p1_is_bat else (186, 220, 255), anchor="mm")
 
-        # 3D Glowing central VS glass medallion & vertical energy divider
-        draw.line([(W // 2, 82), (W // 2, 134)], fill=(250, 204, 21), width=2)
-        draw.line([(W // 2, 230), (W // 2, 282)], fill=(250, 204, 21), width=2)
-        draw.ellipse([W // 2 - 42, 145, W // 2 + 42, 229], fill=(2, 5, 14, 165))
-        draw.ellipse([W // 2 - 48, 134, W // 2 + 48, 230], outline=(250, 204, 21, 90), width=2)
-        draw.ellipse([W // 2 - 42, 140, W // 2 + 42, 224], fill=(16, 20, 38, 232), outline=(250, 204, 21), width=3)
-        draw.ellipse([W // 2 - 33, 144, W // 2 + 33, 176], fill=(38, 48, 82, 232))
-        _draw_text(draw, (W // 2, 182), "VS", font=f_vs, fill=(250, 204, 21), anchor="mm")
+        _draw_center_medallion(draw, W // 2, 182, "VS", ring_col=(250, 204, 21), font_size=32)
 
         _draw_avatar_circle(img, draw, 616, 144, 42, p2, avatars.get(match.player2_id), ring_color=(56, 189, 248))
         _draw_text(draw, (616, 212), p2, font=f_title, fill=(255, 255, 255), anchor="mm")
-        _draw_text(draw, (616, 248), f"BOWL 1ST: {_clean_name(match.current_bowler_username, 14)}", font=f_sub, fill=(186, 220, 255), anchor="mm")
+        _draw_text(draw, (616, 248), f"{'BOWL 1ST' if p1_is_bat else 'BAT 1ST'}: {_clean_name(match.player2_username, 14)}", font=f_sub, fill=(186, 220, 255) if p1_is_bat else (134, 239, 172), anchor="mm")
 
         overs_lbl = f"{match.max_balls // 6} OVERS" if match.max_balls > 0 else "UNLIMITED"
         _draw_card_box(img, [24, 306, W - 24, 360], radius=12, fill=(12, 18, 34), outline=(250, 204, 21), width=2)
@@ -1341,3 +1452,166 @@ class ScoreboardImageGenerator:
         _draw_card_box(img, [190, 194, W - 190, 244], radius=12, fill=(14, 48, 36), outline=(52, 211, 153), width=2)
         _draw_text(draw, (W // 2, 219), f"STARTS IN {countdown_label} • TAP REGISTER BELOW", font=f_cta, fill=(245, 255, 248), anchor="mm")
         return _to_jpeg_bytes(img)
+
+    @staticmethod
+    def render_chase_target_card(match: MatchState, avatars: Optional[Dict[int, Optional[bytes]]] = None) -> bytes:
+        """Generates a 720p 3D Liquid Glass Innings Break & Target Chase banner."""
+        avatars = avatars or {}
+        W, H = 800, 386
+        img, draw = _init_canvas(W, H, theme="crimson_clash", scale=_HD_LANDSCAPE_SCALE)
+        f_title = draw.font(20, bold=True)
+        f_score = draw.font(34, bold=True)
+        f_sub = draw.font(15, bold=False)
+        f_bold = draw.font(17, bold=True)
+
+        _draw_header(img, draw, W, "JPL CRICKET • INNINGS BREAK", "TARGET CHASE", accent=(34, 211, 238), live_dot=True)
+
+        inn1 = match.first_innings
+        target = int(match.target or ((inn1.runs + 1) if inn1 else 1))
+        t1_name = _clean_name((match.team1_name or (inn1.batsman_username if inn1 else match.player1_username)), 14)
+        def_runs = f"{inn1.runs}/{inn1.wickets}" if inn1 else "0/0"
+        def_ov = _format_overs(inn1.balls) if inn1 else "0.0"
+
+        _draw_card_box(img, [24, 72, 342, 286], radius=16, fill=(18, 10, 20), outline=(248, 113, 113), width=2)
+        _draw_badge_pill(draw, 40, 82, "1ST INNINGS", fill=(248, 113, 113), text_fill=(255, 255, 255), font_size=11)
+        if inn1:
+            _draw_avatar_circle(img, draw, 298, 120, 24, t1_name, avatars.get(inn1.batsman_id), ring_color=(248, 113, 113))
+        _draw_text(draw, (40, 116), t1_name, font=f_title, fill=(255, 255, 255))
+        _draw_text(draw, (40, 152), def_runs, font=f_score, fill=(255, 222, 85))
+        _draw_text(draw, (40, 200), f"({def_ov} Ov)  •  DEFENDING", font=f_sub, fill=(205, 220, 242))
+        if inn1:
+            _draw_text(draw, (40, 242), f"4s: {inn1.fours}  •  6s: {inn1.sixes}", font=f_sub, fill=(180, 198, 228))
+
+        _draw_center_medallion(draw, W // 2, 180, str(target), ring_col=(250, 204, 21), font_size=30, y_top=78, y_bot=278, r=42)
+        _draw_badge_pill(draw, W // 2, 122, "TARGET", fill=(250, 204, 21), text_fill=(15, 20, 35), font_size=10, anchor="mm")
+
+        chaser = _clean_name(match.team2_name or match.current_batsman_username, 14)
+        bowl_lbl = _clean_name(match.current_bowler_username, 14)
+        _draw_card_box(img, [458, 72, W - 24, 286], radius=16, fill=(10, 16, 32), outline=(34, 211, 238), width=2)
+        _draw_badge_pill(draw, 474, 82, "2ND INN • CHASE", fill=(34, 211, 238), text_fill=(12, 18, 30), font_size=11)
+        _draw_avatar_circle(img, draw, W - 66, 120, 24, chaser, avatars.get(match.current_batsman_id), ring_color=(34, 211, 238))
+        _draw_text(draw, (474, 116), chaser, font=f_title, fill=(255, 255, 255))
+        _draw_text(draw, (474, 148), f"BOWL: {bowl_lbl}", font=f_sub, fill=(186, 220, 255))
+        balls_lbl = f"{match.max_balls} BALLS" if match.max_balls > 0 else "UNLIMITED BALLS"
+        _draw_text(draw, (474, 186), f"NEED {target} OFF {balls_lbl}", font=f_bold, fill=(134, 239, 172))
+        if match.max_balls > 0:
+            rrr = target / (match.max_balls / 6.0)
+            _draw_badge_pill(draw, 474, 226, f"REQ RATE {rrr:.2f} RPO", fill=(250, 204, 21), text_fill=(15, 20, 35), font_size=11)
+        else:
+            _draw_badge_pill(draw, 474, 226, "UNLIMITED OVERS", fill=(52, 211, 153), text_fill=(12, 18, 30), font_size=11)
+
+        _draw_card_box(img, [24, 298, W - 24, 362], radius=14, fill=(12, 18, 34), outline=(34, 211, 238), width=2)
+        _draw_3d_progress_bar(draw, 44, 314, W - 44, 326, 0.04, (34, 211, 238))
+        _draw_text(draw, (W // 2, 344), f"CHASE READY  •  {target} NEEDED TO WIN  •  60S TURN TIMER", font=draw.font(14, bold=True), fill=(220, 238, 255), anchor="mm")
+        return _to_jpeg_bytes(img)
+
+    @staticmethod
+    def render_super_over_card(
+        match: MatchState,
+        tied_summary: Optional[str] = None,
+        avatars: Optional[Dict[int, Optional[bytes]]] = None,
+    ) -> bytes:
+        """Generates a dramatic 720p Ember-Surge 3D Super Over Shootout card."""
+        avatars = avatars or {}
+        W, H = 800, 386
+        img, draw = _init_canvas(W, H, theme="ember_surge", scale=_HD_LANDSCAPE_SCALE)
+        f_title = draw.font(21, bold=True)
+        f_sub = draw.font(15, bold=False)
+
+        _draw_header(img, draw, W, "SUPER OVER SHOOTOUT", "1 OVER • 1 WICKET", accent=(251, 146, 60), live_dot=True)
+
+        bat_name = _clean_name(match.current_batsman_username, 18)
+        bowl_name = _clean_name(match.current_bowler_username, 18)
+        _draw_card_box(img, [24, 74, 344, 290], radius=16, fill=(22, 12, 18), outline=(250, 204, 21), width=2)
+        _draw_card_box(img, [456, 74, W - 24, 290], radius=16, fill=(16, 12, 24), outline=(248, 113, 113), width=2)
+
+        _draw_avatar_circle(img, draw, 184, 140, 42, bat_name, avatars.get(match.current_batsman_id), ring_color=(250, 204, 21))
+        _draw_badge_pill(draw, 184, 204, "BAT 1ST • SHOOTOUT", fill=(250, 204, 21), text_fill=(15, 20, 35), font_size=11, anchor="mm")
+        _draw_text(draw, (184, 246), bat_name, font=f_title, fill=(255, 255, 255), anchor="mm")
+
+        _draw_center_medallion(draw, W // 2, 182, "SO", ring_col=(251, 146, 60), font_size=30)
+
+        _draw_avatar_circle(img, draw, 616, 140, 42, bowl_name, avatars.get(match.current_bowler_id), ring_color=(248, 113, 113))
+        _draw_badge_pill(draw, 616, 204, "BOWL 1ST • DEFENDER", fill=(248, 113, 113), text_fill=(255, 255, 255), font_size=11, anchor="mm")
+        _draw_text(draw, (616, 246), bowl_name, font=f_title, fill=(255, 255, 255), anchor="mm")
+
+        score_note = _fit_label(tied_summary, 28) if tied_summary else "SCORES TIED"
+        _draw_card_box(img, [24, 306, W - 24, 360], radius=12, fill=(24, 14, 12), outline=(251, 146, 60), width=2)
+        _draw_text(draw, (W // 2, 333), f"MATCH TIED ({score_note})  •  6-BALL WIN-OR-GO-HOME", font=draw.font(16, bold=True), fill=(255, 224, 130), anchor="mm")
+        return _to_jpeg_bytes(img)
+
+    @staticmethod
+    def render_bot_challenge_card(match: MatchState, human_avatar: Optional[bytes] = None) -> bytes:
+        """Generates a cyber-cyan 720p holographic VS AI Bot arena clash banner."""
+        W, H = 800, 386
+        img, draw = _init_canvas(W, H, theme="cyber_cyan", scale=_HD_LANDSCAPE_SCALE)
+        f_title = draw.font(22, bold=True)
+        f_sub = draw.font(15, bold=False)
+
+        _draw_header(img, draw, W, "JPL CRICKET • AI ARENA", _fit_label(match.round_name.upper(), 28), accent=(34, 211, 238), live_dot=True)
+
+        human_is_p1 = (match.player1_id >= 0)
+        h_id = match.player1_id if human_is_p1 else match.player2_id
+        h_name = _clean_name(match.player1_username if human_is_p1 else match.player2_username, 18)
+        b_name = _clean_name(match.player2_username if human_is_p1 else match.player1_username, 18)
+        h_bat_first = (match.current_batsman_id == h_id)
+
+        _draw_card_box(img, [24, 74, 344, 290], radius=16, fill=(10, 22, 30), outline=(52, 211, 153), width=2)
+        _draw_card_box(img, [456, 74, W - 24, 290], radius=16, fill=(10, 18, 36), outline=(34, 211, 238), width=2)
+
+        _draw_avatar_circle(img, draw, 184, 142, 42, h_name, human_avatar, ring_color=(52, 211, 153))
+        _draw_text(draw, (184, 210), h_name, font=f_title, fill=(255, 255, 255), anchor="mm")
+        _draw_text(draw, (184, 246), f"{'BAT 1ST' if h_bat_first else 'BOWL 1ST'}  •  CHALLENGER", font=f_sub, fill=(134, 239, 172), anchor="mm")
+
+        _draw_center_medallion(draw, W // 2, 182, "VS", ring_col=(34, 211, 238), font_size=32)
+
+        _draw_ai_crest(img, 616, 142, radius=42)
+        _draw_text(draw, (616, 210), b_name.upper(), font=f_title, fill=(125, 249, 255), anchor="mm")
+        _draw_text(draw, (616, 246), f"{'BOWL 1ST' if h_bat_first else 'BAT 1ST'}  •  ADAPTIVE AI", font=f_sub, fill=(186, 230, 255), anchor="mm")
+
+        overs_lbl = f"{match.max_balls // 6} OVERS" if match.max_balls > 0 else "UNLIMITED"
+        _draw_card_box(img, [24, 306, W - 24, 360], radius=12, fill=(10, 20, 34), outline=(34, 211, 238), width=2)
+        _draw_text(draw, (W // 2, 333), f"{overs_lbl}  •  NUMBERS {match.min_number}-{match.max_number}  •  PSYCHOLOGY ENGINE AI", font=draw.font(16, bold=True), fill=(180, 245, 255), anchor="mm")
+        return _to_jpeg_bytes(img)
+
+    @staticmethod
+    def render_static_banner(kind: str) -> bytes:
+        """Generates cohesive <50KB HD 3D Liquid Glass banners for static asset refreshes."""
+        W, H = 800, 386
+        static_s = 1.25
+        if kind == "wicket":
+            img, draw = _init_canvas(W, H, theme="crimson_clash", scale=static_s)
+            _draw_header(img, draw, W, "JPL CRICKET • BREAKTHROUGH", "WICKET FALLEN", accent=(248, 113, 113), live_dot=True)
+            _draw_card_box(img, [32, 74, W - 32, H - 24], radius=20, fill=(18, 10, 18), outline=(248, 113, 113), width=3, alpha=116)
+            _draw_wickets_icon(img, 148, 186, scale_px=42, color=(248, 113, 113))
+            _draw_wickets_icon(img, W - 148, 186, scale_px=42, color=(248, 113, 113))
+            _draw_badge_pill(draw, W // 2, 118, "BIG STRIKE", fill=(248, 113, 113), text_fill=(255, 255, 255), font_size=13, anchor="mm")
+            _draw_text(draw, (W // 2, 184), "OUT! WICKET!", font=draw.font(46, bold=True), fill=(255, 255, 255), anchor="mm")
+            _draw_text(draw, (W // 2, 244), "CLEAN BOWLED  •  BACK TO THE PAVILION", font=draw.font(18, bold=True), fill=(252, 195, 195), anchor="mm")
+            _draw_card_box(img, [170, 286, W - 170, 336], radius=12, fill=(32, 12, 18), outline=(248, 113, 113), width=1, alpha=145)
+            _draw_text(draw, (W // 2, 311), "NEW BATTER WALKING TO THE CREASE", font=draw.font(15, bold=True), fill=(255, 224, 130), anchor="mm")
+            return _to_jpeg_bytes(img, quality=80, max_kb=47)
+        if kind == "champion":
+            img, draw = _init_canvas(W, H, theme="royal_gold", scale=static_s)
+            _draw_header(img, draw, W, "JPL CRICKET • HALL OF FAME", "CHAMPIONSHIP VICTORY", accent=(250, 204, 21))
+            _draw_card_box(img, [32, 74, W - 32, H - 24], radius=20, fill=(16, 14, 24), outline=(250, 204, 21), width=3, alpha=116)
+            _draw_trophy_icon(img, 142, 188, scale_px=38, color=(250, 204, 21))
+            _draw_trophy_icon(img, W - 142, 188, scale_px=38, color=(250, 204, 21))
+            _draw_badge_pill(draw, W // 2, 118, "TOURNAMENT WINNER", fill=(250, 204, 21), text_fill=(15, 20, 35), font_size=13, anchor="mm")
+            _draw_text(draw, (W // 2, 186), "CHAMPION", font=draw.font(48, bold=True), fill=(255, 226, 95), anchor="mm")
+            _draw_text(draw, (W // 2, 246), "JPL CRICKET LEGEND  •  CROWNED VICTORY", font=draw.font(18, bold=True), fill=(242, 248, 255), anchor="mm")
+            _draw_card_box(img, [170, 286, W - 170, 336], radius=12, fill=(14, 48, 36), outline=(52, 211, 153), width=1, alpha=145)
+            _draw_text(draw, (W // 2, 311), "CHECK /CARD & /LEADERBOARD FOR UPDATED ELO", font=draw.font(14, bold=True), fill=(225, 255, 240), anchor="mm")
+            return _to_jpeg_bytes(img, quality=80, max_kb=47)
+        # solo_challenge
+        img, draw = _init_canvas(W, H, theme="vs_clash", scale=static_s)
+        _draw_header(img, draw, W, "JPL CRICKET • SOLO ARENA", "SURVIVAL MODE", accent=(34, 211, 238), live_dot=True)
+        _draw_card_box(img, [32, 74, W - 32, H - 24], radius=20, fill=(12, 16, 30), outline=(56, 189, 248), width=3, alpha=116)
+        _draw_star(draw, 110, 186, 20, (250, 204, 21))
+        _draw_star(draw, W - 110, 186, 20, (250, 204, 21))
+        _draw_badge_pill(draw, W // 2, 118, "ROTATION TOURNAMENT", fill=(56, 189, 248), text_fill=(12, 18, 32), font_size=13, anchor="mm")
+        _draw_text(draw, (W // 2, 184), "SOLO ARENA", font=draw.font(46, bold=True), fill=(255, 224, 90), anchor="mm")
+        _draw_text(draw, (W // 2, 244), "SURVIVE THE CREASE  •  LAST BATTER STANDING", font=draw.font(18, bold=True), fill=(225, 238, 255), anchor="mm")
+        _draw_card_box(img, [130, 286, W - 130, 336], radius=12, fill=(14, 22, 42), outline=(250, 204, 21), width=1, alpha=145)
+        _draw_text(draw, (W // 2, 311), "BAT UNTIL OUT  •  6-BALL BOWLER CYCLE  •  NUMBERS 1-6", font=draw.font(14, bold=True), fill=(255, 226, 130), anchor="mm")
+        return _to_jpeg_bytes(img, quality=80, max_kb=47)
