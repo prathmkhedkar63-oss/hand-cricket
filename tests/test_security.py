@@ -545,7 +545,7 @@ async def test_owner_live_health_monitor_and_auto_stop_on_command(tmp_path, monk
     iso_db = JSONDatabaseManager(data_dir=tmp_path / "owner_health")
     owner_id = 91929394
     other_id = 51525354
-    assert admin_handlers._HEALTH_TICK_INTERVAL_SECONDS == 1.0
+    assert admin_handlers._HEALTH_TICK_INTERVAL_SECONDS == 0.5
     assert admin_handlers._HEALTH_MAX_TICKS is None
     monkeypatch.setattr(settings, "SUPER_ADMIN_ID", owner_id)
     monkeypatch.setattr(admin_handlers, "_HEALTH_TICK_INTERVAL_SECONDS", 0.01)
@@ -602,7 +602,20 @@ async def test_owner_live_health_monitor_and_auto_stop_on_command(tmp_path, monk
 
         with patch("bot.middlewares.auth_middleware.db", iso_db), \
              patch("bot.services.stats_service.db", iso_db):
-            res = await auth_mw(next_handler, stats_msg, {"event_from_user": owner_msg.from_user, "bot": bot})
+            # Verify AuthMiddleware stops /health even when passed a real aiogram Update wrapper (dp.update middleware)
+            from aiogram.types import Update
+            import datetime as _dt
+            upd_stats = Update.model_validate({
+                "update_id": 77,
+                "message": {
+                    "message_id": 77,
+                    "date": int(_dt.datetime.now().timestamp()),
+                    "chat": {"id": owner_id, "type": "private"},
+                    "from": {"id": owner_id, "is_bot": False, "first_name": "Owner", "username": "OwnerDev"},
+                    "text": "/stats",
+                },
+            })
+            res = await auth_mw(next_handler, upd_stats, {"event_from_user": owner_msg.from_user, "bot": bot})
         assert res == "handled"
         next_handler.assert_awaited_once()
         assert admin_handlers.has_active_health_monitor(owner_id) is False

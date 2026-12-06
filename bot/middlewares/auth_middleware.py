@@ -96,7 +96,13 @@ class AuthMiddleware(BaseMiddleware):
         cur_db_id = id(db)
 
         # Auto-track group chat IDs in settings.known_groups (writes once per new group)
-        chat = getattr(event, "chat", None) or getattr(getattr(event, "message", None), "chat", None)
+        msg_obj = event if isinstance(event, Message) else getattr(event, "message", None)
+        cb_obj = event if isinstance(event, CallbackQuery) else getattr(event, "callback_query", None)
+        chat = (
+            getattr(event, "chat", None)
+            or getattr(msg_obj, "chat", None)
+            or getattr(getattr(cb_obj, "message", None), "chat", None)
+        )
         chat_id = getattr(chat, "id", None)
         if chat and isinstance(chat_id, int) and chat_id < 0:
             if not AuthMiddleware._groups_hydrated or AuthMiddleware._groups_db_id != cur_db_id:
@@ -156,18 +162,18 @@ class AuthMiddleware(BaseMiddleware):
                 while len(AuthMiddleware._seen_users) > AuthMiddleware.MAX_SEEN_USERS:
                     AuthMiddleware._seen_users.popitem(last=False)
             if user_info.get("is_banned"):
-                if isinstance(event, CallbackQuery):
-                    await event.answer("🚫 Your account has been banned from this bot.", show_alert=True)
-                elif isinstance(event, Message):
-                    await reply_command(event, "🚫 Your account has been banned from this bot.")
+                if isinstance(cb_obj, CallbackQuery):
+                    await cb_obj.answer("🚫 Your account has been banned from this bot.", show_alert=True)
+                elif isinstance(msg_obj, Message):
+                    await reply_command(msg_obj, "🚫 Your account has been banned from this bot.")
                 return
 
-            if isinstance(event, Message):
+            if isinstance(msg_obj, Message):
                 if getattr(chat, "type", None) == "private":
                     from bot.services.media_service import MediaService
 
                     MediaService.mark_dm_verified(data.get("bot"), user.id)
-                raw_txt = getattr(event, "text", None)
+                raw_txt = getattr(msg_obj, "text", None)
                 if isinstance(raw_txt, str):
                     stripped = raw_txt.strip()
                     if stripped.startswith("/"):
@@ -196,13 +202,13 @@ class AuthMiddleware(BaseMiddleware):
 
             if not bot_enabled:
                 if not is_super_admin(user.id, user.username):
-                    if isinstance(event, CallbackQuery):
-                        await event.answer("🛑 The bot is currently stopped by an administrator.", show_alert=True)
-                    elif isinstance(event, Message):
-                        is_dm = getattr(event.chat, "type", None) == "private"
-                        is_cmd = bool(event.text and event.text.strip().startswith("/"))
+                    if isinstance(cb_obj, CallbackQuery):
+                        await cb_obj.answer("🛑 The bot is currently stopped by an administrator.", show_alert=True)
+                    elif isinstance(msg_obj, Message):
+                        is_dm = getattr(msg_obj.chat, "type", None) == "private"
+                        is_cmd = bool(msg_obj.text and msg_obj.text.strip().startswith("/"))
                         if is_dm or is_cmd:
-                            await reply_command(event, "🛑 The bot is currently stopped by an administrator.")
+                            await reply_command(msg_obj, "🛑 The bot is currently stopped by an administrator.")
                     return
 
             data["user_info"] = user_info

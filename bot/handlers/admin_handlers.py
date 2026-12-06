@@ -256,7 +256,7 @@ def _get_process_ram_mb() -> Optional[float]:
     return None if ram_mb is None else round(ram_mb, 1)
 
 
-_HEALTH_TICK_INTERVAL_SECONDS: float = 1.0
+_HEALTH_TICK_INTERVAL_SECONDS: float = 0.5
 _HEALTH_MAX_TICKS: Optional[int] = None
 _active_health_monitors: dict[int, dict] = {}
 
@@ -857,11 +857,17 @@ async def _run_health_monitor_loop(user_id: int, chat_id: int, message_id: int, 
     transient_errors = 0
     try:
         tick = 1
+        next_tick_at = time.monotonic() + _HEALTH_TICK_INTERVAL_SECONDS
         while True:
             tick += 1
             if _HEALTH_MAX_TICKS is not None and tick > _HEALTH_MAX_TICKS + 1:
                 break
-            await asyncio.sleep(_HEALTH_TICK_INTERVAL_SECONDS)
+            sleep_for = next_tick_at - time.monotonic()
+            if sleep_for > 0:
+                await asyncio.sleep(sleep_for)
+            else:
+                await asyncio.sleep(0)
+            next_tick_at = time.monotonic() + _HEALTH_TICK_INTERVAL_SECONDS
             entry = _active_health_monitors.get(user_id)
             if not entry or entry.get("message_id") != message_id:
                 return
@@ -881,6 +887,7 @@ async def _run_health_monitor_loop(user_id: int, chat_id: int, message_id: int, 
                 transient_errors = 0
             except TelegramRetryAfter as e:
                 await asyncio.sleep(float(getattr(e, "retry_after", 2.0)) + 0.5)
+                next_tick_at = time.monotonic() + _HEALTH_TICK_INTERVAL_SECONDS
             except TelegramForbiddenError:
                 _active_health_monitors.pop(user_id, None)
                 return
@@ -888,16 +895,19 @@ async def _run_health_monitor_loop(user_id: int, chat_id: int, message_id: int, 
                 err_low = str(e).lower()
                 if "not modified" in err_low:
                     continue
+                logger.warning(f"Live /health monitor stopped on BadRequest: {e}")
                 _active_health_monitors.pop(user_id, None)
                 return
             except (TelegramNetworkError, asyncio.TimeoutError, OSError):
                 transient_errors += 1
                 if transient_errors >= 5:
+                    logger.warning("Live /health monitor stopped after repeated network timeouts.")
                     _active_health_monitors.pop(user_id, None)
                     return
                 await asyncio.sleep(2.0)
+                next_tick_at = time.monotonic() + _HEALTH_TICK_INTERVAL_SECONDS
             except Exception as e:
-                logger.debug(f"Live /health monitor stopped on error: {e}")
+                logger.warning(f"Live /health monitor stopped on error: {e}", exc_info=True)
                 _active_health_monitors.pop(user_id, None)
                 return
     except asyncio.CancelledError:
