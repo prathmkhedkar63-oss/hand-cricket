@@ -1518,3 +1518,69 @@ async def test_fast_ram_cleanup_pipeline_and_post_match_reclaim(tmp_path):
     assert task is not None
     await task
     assert _cached_bg_surface.cache_info().currsize == 0
+
+
+@pytest.mark.asyncio
+async def test_turn_resilience_against_reply_and_media_errors_prevents_match_stall(tmp_path):
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from bot.services.game_service import GameService
+    from database.json_manager import JSONDatabaseManager
+    from game_engine.bot_ai import BotPsychologyEngine
+
+    iso_db = JSONDatabaseManager(data_dir=tmp_path / "turn_resilience")
+    human_id = 776655
+    bot = MagicMock()
+    bot.send_message = AsyncMock(return_value=MagicMock(message_id=201))
+    bot.delete_message = AsyncMock()
+
+    # 1. Human bowling to Bot AI when source_message.reply raises -> Bot STILL bats & prompts next turn
+    m_bowl = GameEngine.create_match(
+        "m_res_bowl", BotPsychologyEngine.BOT_USER_ID, BotPsychologyEngine.BOT_USERNAME,
+        human_id, "HumanBowl", group_chat_id=human_id, max_balls=12, wickets_per_innings=1,
+    )
+    m_bowl.current_batsman_id = BotPsychologyEngine.BOT_USER_ID
+    m_bowl.current_batsman_username = BotPsychologyEngine.BOT_USERNAME
+    m_bowl.current_bowler_id = human_id
+    m_bowl.current_bowler_username = "HumanBowl"
+    GameService.active_matches[m_bowl.match_id] = m_bowl
+    GameService._refresh_match_indexes(m_bowl)
+
+    bad_src = MagicMock()
+    bad_src.reply = AsyncMock(side_effect=RuntimeError("Message deleted"))
+    bad_src.react = AsyncMock(side_effect=RuntimeError("Reaction forbidden"))
+
+    try:
+        with patch("bot.services.game_service.db", iso_db), \
+             patch("bot.services.media_service.MediaService.send_video_or_animation", AsyncMock(side_effect=RuntimeError("Net blip"))), \
+             patch("bot.services.stats_service.StatsService.schedule_leaderboard_refresh", lambda: None):
+            ok, _ = await GameService.handle_bowler_delivery(m_bowl.match_id, human_id, 3, bot, source_message=bad_src)
+        assert ok is True
+        # Ball resolved cleanly & next turn progressed (either match ended OR timer active)
+        if m_bowl.status == MatchStatus.IN_PROGRESS:
+            assert m_bowl.match_id in GameService._turn_timers
+            assert not GameService._turn_timers[m_bowl.match_id].done()
+    finally:
+        GameService.cleanup_match_cache(m_bowl.match_id)
+
+    # 2. Human batting against Bot AI when cleanup_transients / video / persistence raise -> turn STILL advances to next prompt & timer
+    m_bat = GameEngine.create_match(
+        "m_res_bat", human_id, "HumanBat",
+        BotPsychologyEngine.BOT_USER_ID, BotPsychologyEngine.BOT_USERNAME,
+        group_chat_id=human_id, max_balls=12, wickets_per_innings=1,
+    )
+    GameEngine.record_bowler_choice(m_bat, BotPsychologyEngine.BOT_USER_ID, 4)
+    GameService.active_matches[m_bat.match_id] = m_bat
+    GameService._refresh_match_indexes(m_bat)
+
+    try:
+        with patch("bot.services.game_service.db", iso_db), \
+             patch.object(GameService, "cleanup_transients", AsyncMock(side_effect=RuntimeError("Transient err"))), \
+             patch.object(GameService, "_send_ball_outcome", AsyncMock(side_effect=RuntimeError("Video err"))), \
+             patch("bot.services.stats_service.StatsService.schedule_leaderboard_refresh", lambda: None):
+            ok, _ = await GameService.handle_batsman_shot(m_bat.match_id, human_id, 6, bot, source_message=bad_src)
+        assert ok is True
+        if m_bat.status == MatchStatus.IN_PROGRESS:
+            assert m_bat.match_id in GameService._turn_timers
+            assert not GameService._turn_timers[m_bat.match_id].done()
+    finally:
+        GameService.cleanup_match_cache(m_bat.match_id)

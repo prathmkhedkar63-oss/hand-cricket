@@ -778,3 +778,15 @@ async def test_dm_ball_antispam_tier1_tier2_retry_backoff_and_lean_auth(tmp_path
             assert 712999 not in AuthMiddleware._seen_user_records
     finally:
         AuthMiddleware._seen_users.pop(712999, None)
+
+    # 6. Normal 6-ball DM over (1 ball every ~0.35s) is NOT muted by default RateLimitMiddleware
+    fast_dm_rl = RateLimitMiddleware()
+    fast_user = MagicMock(id=88115)
+    t_now = 1000.0
+    with patch("bot.middlewares.rate_limit_middleware.time.time", side_effect=lambda: t_now):
+        for ball in range(6):
+            msg = MagicMock(spec=Message, text=str((ball % 6) + 1), chat=dm_chat)
+            msg.reply = AsyncMock()
+            assert await fast_dm_rl(ok_handler, msg, {"event_from_user": fast_user}) == "ok"
+            t_now += 0.35
+            msg.reply.assert_not_awaited()

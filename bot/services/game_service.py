@@ -49,18 +49,10 @@ class GameService:
 
     @classmethod
     async def _try_enter_turn(cls, match: MatchState, actor_id: int, source_message: Optional[Message]) -> bool:
-        """Atomically acquires the turn slot for a match; silently drops overlapping burst spam."""
+        """Atomically acquires the turn slot for a match; drops true in-flight overlapping collisions."""
         mid = match.match_id
         now = time.monotonic()
-        is_dm_bot = bool(
-            source_message is not None
-            and match.group_chat_id == actor_id
-            and (match.player1_id < 0 or match.player2_id < 0)
-        )
-        busy = (mid in cls._in_flight_turns) or (
-            is_dm_bot and (now - cls._bot_prompt_ready_at.get(mid, 0.0)) < 0.35
-        )
-        if busy:
+        if mid in cls._in_flight_turns:
             if source_message is not None and (now - cls._last_busy_react_ts.get(mid, 0.0)) >= 2.0:
                 cls._last_busy_react_ts[mid] = now
                 try:
@@ -70,6 +62,26 @@ class GameService:
             return False
         cls._in_flight_turns.add(mid)
         return True
+
+    @classmethod
+    async def _ensure_turn_watchdog(cls, match: MatchState, bot: Bot) -> None:
+        """Guarantees an IN_PROGRESS match never stalls without a turn timer after partial send errors."""
+        if match.status != MatchStatus.IN_PROGRESS:
+            return
+        mid = match.match_id
+        timer = cls._turn_timers.get(mid)
+        if timer is not None and not timer.done():
+            return
+        if match.pending_bowler_number is None:
+            if match.current_bowler_id == BotPsychologyEngine.BOT_USER_ID:
+                await cls.prompt_bowler(match, bot)
+            else:
+                cls.start_turn_timer(mid, "bowler", bot)
+        else:
+            if match.current_batsman_id == BotPsychologyEngine.BOT_USER_ID:
+                await cls.prompt_batsman_in_group(match, bot)
+            else:
+                cls.start_turn_timer(mid, "batsman", bot)
 
     @classmethod
     async def react_positive(cls, message: Message):
@@ -787,10 +799,7 @@ class GameService:
         if match.group_chat_id and match.group_chat_id != bowler_id:
             tasks.append(cls._delete_last_prompt(match.match_id, match.group_chat_id, bot))
             tasks.append(_send_group_prompt())
-        await asyncio.gather(*tasks)
-
-        if match.group_chat_id == bowler_id and (match.player1_id < 0 or match.player2_id < 0):
-            cls._bot_prompt_ready_at[match.match_id] = time.monotonic()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
         cls.start_turn_timer(match.match_id, "bowler", bot)
 
@@ -836,9 +845,8 @@ class GameService:
             await asyncio.gather(
                 cls._delete_last_prompt(match.match_id, match.group_chat_id, bot),
                 _send_bat_prompt(),
+                return_exceptions=True,
             )
-            if match.group_chat_id == batsman_id and (match.player1_id < 0 or match.player2_id < 0):
-                cls._bot_prompt_ready_at[match.match_id] = time.monotonic()
         cls.start_turn_timer(match.match_id, "batsman", bot)
 
     @classmethod
@@ -858,6 +866,13 @@ class GameService:
             return False, ""
         try:
             return await cls._process_bowler_delivery(match, bowler_id, number, bot, source_message)
+        except Exception as e:
+            logger.error(f"Recovering from delivery error in {match_id}: {e}", exc_info=True)
+            try:
+                await cls._ensure_turn_watchdog(match, bot)
+            except Exception:
+                pass
+            return False, "Temporary error while processing delivery; your turn timer is active."
         finally:
             if not _internal_ai:
                 cls._in_flight_turns.discard(match_id)
@@ -893,19 +908,32 @@ class GameService:
             else f"🔒 Bowled <b>{number}</b>! Waiting for <b>{bat_clean}</b> to bat."
         )
 
-        # Send DM feedback + cleanup transients + prompt batsman concurrently
-        concurrent_ops = [
-            cls.cleanup_transients(match_id, bot),
-            cls.prompt_batsman_in_group(match, bot),
-        ]
-        if source_message is not None:
-            async def _reply_dm() -> None:
+        async def _safe_reply_dm() -> None:
+            if source_message is None:
+                return
+            try:
                 await source_message.reply(confirm_text, parse_mode="HTML")
+            except Exception as e:
+                logger.debug(f"Could not reply to DM delivery message: {e}")
 
-            concurrent_ops.append(cls.react_positive(source_message))
-            concurrent_ops.append(_reply_dm())
-        await asyncio.gather(*concurrent_ops)
+        if is_vs_bot:
+            pre_ops = [cls.cleanup_transients(match_id, bot)]
+            if source_message is not None:
+                pre_ops.append(cls.react_positive(source_message))
+                pre_ops.append(_safe_reply_dm())
+            await asyncio.gather(*pre_ops, return_exceptions=True)
+            await cls.prompt_batsman_in_group(match, bot)
+        else:
+            concurrent_ops = [
+                cls.cleanup_transients(match_id, bot),
+                cls.prompt_batsman_in_group(match, bot),
+            ]
+            if source_message is not None:
+                concurrent_ops.append(cls.react_positive(source_message))
+                concurrent_ops.append(_safe_reply_dm())
+            await asyncio.gather(*concurrent_ops, return_exceptions=True)
 
+        await cls._ensure_turn_watchdog(match, bot)
         return True, f"🔒 Bowled <b>{number}</b>! Waiting for <b>{bat_clean}</b> to bat."
 
     _RUN_VIDEO_KEYS: Dict[int, str] = {0: "dot", 1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6"}
@@ -985,6 +1013,13 @@ class GameService:
             return False, ""
         try:
             return await cls._process_batsman_shot(match, batsman_id, number, bot, source_message)
+        except Exception as e:
+            logger.error(f"Recovering from batsman turn error in {match_id}: {e}", exc_info=True)
+            try:
+                await cls._ensure_turn_watchdog(match, bot)
+            except Exception:
+                pass
+            return False, "Temporary error while processing shot; resuming match."
         finally:
             if not _internal_ai:
                 cls._in_flight_turns.discard(match_id)
@@ -1042,9 +1077,12 @@ class GameService:
         async def _persist_if_needed() -> None:
             if not should_flush:
                 return
-            if not is_match_end and len(cls._pending_balls) >= 120:
-                await cls.flush_pending_balls()
-            await cls.save_match(match, flush_disk=True)
+            try:
+                if not is_match_end and len(cls._pending_balls) >= 120:
+                    await cls.flush_pending_balls()
+                await cls.save_match(match, flush_disk=True)
+            except Exception as e:
+                logger.warning(f"Non-fatal match persistence hiccup for {match_id}: {e}")
 
         inn_obj = (match.first_innings if ball.innings_num == 1 else match.second_innings) if (is_over_end and not is_innings_break and not is_match_end) else None
 
@@ -1062,8 +1100,9 @@ class GameService:
         if need_over_av:
             wave1.append(MediaService.get_user_avatar_bytes(bot, inn_obj.batsman_id))
 
-        wave1_res = await asyncio.gather(*wave1)
-        bat_av = wave1_res[-1] if need_over_av else None
+        wave1_res = await asyncio.gather(*wave1, return_exceptions=True)
+        raw_av = wave1_res[-1] if (need_over_av and wave1_res) else None
+        bat_av = None if isinstance(raw_av, BaseException) else raw_av
 
         # 2. Post Over Scoreboard image at end of over (compact caption + Solo rotation folded in)
         if match.group_chat_id:
@@ -1159,6 +1198,7 @@ class GameService:
                         except Exception:
                             pass
                 await cls.prompt_bowler(match, bot)
+                await cls._ensure_turn_watchdog(match, bot)
                 return True, "Super Over started!"
 
         # 4. Check if Match Completed
@@ -1234,8 +1274,9 @@ class GameService:
                 except Exception:
                     pass
 
-        # 5. Prompt bowler for the next ball
+        # 5. Prompt bowler for the next ball and verify active timer
         await cls.prompt_bowler(match, bot)
+        await cls._ensure_turn_watchdog(match, bot)
         return True, "Ball processed."
 
     @classmethod

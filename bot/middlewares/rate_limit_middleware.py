@@ -8,7 +8,7 @@ from aiogram.types import TelegramObject, User, CallbackQuery, Message
 class RateLimitMiddleware(BaseMiddleware):
     """
     Lightweight, memory-bounded anti-spam & flood protection middleware.
-    - Keeps PvP group digits ultra-responsive (0.12s) while pacing DM AI digits (0.45s, 6/5s)
+    - Keeps PvP group digits ultra-responsive (0.12s) while pacing DM copy-paste bursts (0.25s, 12/5s)
     - Enforces heavy command & heavy image/launch callback cooldowns (per-user & per-group)
     - Warns once on flood mute and drops subsequent muted packets silently
     """
@@ -42,8 +42,8 @@ class RateLimitMiddleware(BaseMiddleware):
         flood_window: float = 5.0,
         mute_seconds: float = 10.0,
         heavy_cmd_cooldown: float = 2.0,
-        dm_digit_limit_seconds: float = 0.45,
-        dm_digit_flood_count: int = 6,
+        dm_digit_limit_seconds: float = 0.25,
+        dm_digit_flood_count: int = 12,
         heavy_cb_cooldown: float = 2.5,
         group_heavy_cooldown: float = 5.0,
     ):
@@ -136,7 +136,7 @@ class RateLimitMiddleware(BaseMiddleware):
                 min_gap = 0.0
             elif is_gameplay_num:
                 if is_dm and self.limit_seconds > 0 and self.dm_digit_limit_seconds > 0:
-                    min_gap = max(self.limit_seconds, self.dm_digit_limit_seconds)
+                    min_gap = self.dm_digit_limit_seconds
                 else:
                     min_gap = min(self.limit_seconds, 0.12)
             else:
