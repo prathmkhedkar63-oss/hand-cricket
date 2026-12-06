@@ -1,3 +1,4 @@
+from functools import lru_cache
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 def get_admin_dashboard_keyboard() -> InlineKeyboardMarkup:
@@ -20,3 +21,13 @@ def get_admin_dashboard_keyboard() -> InlineKeyboardMarkup:
         ]
     ]
     return InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+
+@lru_cache(maxsize=2)
+def get_health_stop_keyboard(owner_id: int) -> InlineKeyboardMarkup:
+    """Cached single-button inline keyboard shown under the live owner /health monitor."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🛑 Stop Monitoring", callback_data=f"health_stop:{owner_id}")]
+        ]
+    )

@@ -14,7 +14,7 @@ from bot.services.tournament_service import TournamentService
 from bot.services.solo_tournament_service import SoloTournamentService
 from bot.services.host_tournament_service import HostTournamentService
 from bot.services.media_service import reply_command
-from bot.keyboards.admin_keyboards import get_admin_dashboard_keyboard
+from bot.keyboards.admin_keyboards import get_admin_dashboard_keyboard, get_health_stop_keyboard
 from bot.middlewares.auth_middleware import is_admin_user, is_super_admin
 
 router = Router(name="admin_handlers")
@@ -270,25 +270,67 @@ def has_active_health_monitor(user_id: int) -> bool:
     return bool(task and not task.done())
 
 
+_BAR_FILL = "██████████"
+_BAR_EMPTY = "░░░░░░░░░░"
+_RAM_SOFT_BUDGET_MB = 512.0
+
+
+def _bar_3d(pct: float, width: int = 10) -> str:
+    """Zero-allocation tactile bar meter for 3D monospace health cards."""
+    clamped = 0.0 if pct < 0.0 else (100.0 if pct > 100.0 else pct)
+    filled = round((clamped / 100.0) * width)
+    return f"{_BAR_FILL[:filled]}{_BAR_EMPTY[:width - filled]}"
+
+
 def _format_live_health_text(snap: dict, tick: int, active: bool = True, stop_reason: str = "") -> str:
-    """Format a compact text-only RAM & CPU status block with minimal string allocations."""
+    """Format a compact 3D-boxed text RAM & CPU monitor with fixed-width alignment."""
     ram_val = snap.get("ram_mb")
     peak_val = snap.get("peak_ram_mb")
-    ram_s = f"{ram_val:.1f} MB" if isinstance(ram_val, (int, float)) else "N/A"
-    peak_s = f"{peak_val:.1f} MB" if isinstance(peak_val, (int, float)) else "N/A"
+    if isinstance(ram_val, (int, float)):
+        ram_s = f"{ram_val:.1f} MB"
+        ram_pct = min(100, max(0, round((float(ram_val) / _RAM_SOFT_BUDGET_MB) * 100.0)))
+    else:
+        ram_s = "N/A"
+        ram_pct = 0
+    peak_s = f"Pk {peak_val:.1f} MB" if isinstance(peak_val, (int, float)) else "Pk N/A"
     cpu_pct = float(snap.get("cpu_pct") or 0.0)
     cpu_norm = float(snap.get("cpu_norm_pct") or 0.0)
+
     pulse = "🟢" if (tick % 2 == 1) else "🔵"
-    status_line = f"{pulse} LIVE (Tick #{tick})" if active else f"⏸️ STOPPED ({stop_reason or 'Done'})"
+    if active:
+        header = f"⚡ <b>JPL LIVE HEALTH</b> • {pulse} LIVE (Tick #{tick})"
+    else:
+        safe_reason = html.escape(stop_reason or "Done")
+        header = f"⚡ <b>JPL LIVE HEALTH</b> • ⏸️ STOPPED ({safe_reason})"
+
+    r1 = f" ▸ RAM  [{_bar_3d(ram_pct)}] {ram_pct:3d}%".ljust(30)[:30]
+    r2 = f"   {ram_s} / {peak_s}".ljust(30)[:30]
+    c1 = f" ▸ CPU  [{_bar_3d(min(100.0, cpu_pct))}] {min(999.9, cpu_pct):4.1f}%".ljust(30)[:30]
+    c2 = f"   Core {cpu_pct:4.1f}% • Sys {cpu_norm:4.1f}%".ljust(30)[:30]
+    e1 = f" ▸ BOT  Live:{snap.get('active_matches', 0):>2} • Buf:{snap.get('pending_balls', 0):>3}".ljust(30)[:30]
+    e2 = (
+        f"   Tmr:{snap.get('turn_timers', 0):>2} • "
+        f"Tbl:{snap.get('db_cached_tables', 0):>2} • "
+        f"Av:{snap.get('avatar_cache', 0):>2}"
+    ).ljust(30)[:30]
     interval_lbl = f"{_HEALTH_TICK_INTERVAL_SECONDS:g}s"
+
     return (
-        f"🖥️ <b>BOT LIVE HEALTH</b> • {status_line}\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"💾 <b>RAM:</b> <code>{ram_s}</code> (Peak: <code>{peak_s}</code>)\n"
-        f"⚙️ <b>CPU:</b> <code>{cpu_pct:.1f}%</code> (Total: <code>{cpu_norm:.1f}%</code>)\n"
-        f"🏏 <b>Active:</b> {snap.get('active_matches', 0)} matches • {snap.get('pending_balls', 0)} balls buf\n"
-        f"🗂️ <b>Cache:</b> {snap.get('db_cached_tables', 0)} DB tables • {snap.get('avatar_cache', 0)} avatars\n"
-        f"<i>Updates every {interval_lbl} • Send any other /command to stop</i>"
+        f"{header}\n"
+        f"<pre>"
+        f"╔══════════════════════════════╗░\n"
+        f"║{r1}║▓\n"
+        f"║{r2}║▓\n"
+        f"╠══════════════════════════════╣▓\n"
+        f"║{c1}║▓\n"
+        f"║{c2}║▓\n"
+        f"╠══════════════════════════════╣▓\n"
+        f"║{e1}║▓\n"
+        f"║{e2}║▓\n"
+        f"╚══════════════════════════════╝▓\n"
+        f" ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓"
+        f"</pre>\n"
+        f"<i>↻ Updates every {interval_lbl} • Tap Stop or send any /command</i>"
     )
 
 
@@ -326,6 +368,7 @@ async def stop_health_monitor(user_id: int, reason: str = "Stopped on new comman
                 message_id=message_id,
                 text=stopped_text,
                 parse_mode="HTML",
+                reply_markup=None,
             )
         except Exception:
             pass
@@ -801,10 +844,17 @@ async def _run_health_monitor_loop(user_id: int, chat_id: int, message_id: int, 
     from bot.services.system_metrics import collect_runtime_metrics
 
     try:
-        from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+        from aiogram.exceptions import (
+            TelegramBadRequest,
+            TelegramForbiddenError,
+            TelegramNetworkError,
+            TelegramRetryAfter,
+        )
     except Exception:
-        TelegramBadRequest = TelegramForbiddenError = TelegramRetryAfter = ()
+        TelegramBadRequest = TelegramForbiddenError = TelegramNetworkError = TelegramRetryAfter = ()
 
+    stop_kb = get_health_stop_keyboard(user_id)
+    transient_errors = 0
     try:
         tick = 1
         while True:
@@ -826,7 +876,9 @@ async def _run_health_monitor_loop(user_id: int, chat_id: int, message_id: int, 
                     message_id=message_id,
                     text=text,
                     parse_mode="HTML",
+                    reply_markup=stop_kb,
                 )
+                transient_errors = 0
             except TelegramRetryAfter as e:
                 await asyncio.sleep(float(getattr(e, "retry_after", 2.0)) + 0.5)
             except TelegramForbiddenError:
@@ -838,7 +890,14 @@ async def _run_health_monitor_loop(user_id: int, chat_id: int, message_id: int, 
                     continue
                 _active_health_monitors.pop(user_id, None)
                 return
-            except Exception:
+            except (TelegramNetworkError, asyncio.TimeoutError, OSError):
+                transient_errors += 1
+                if transient_errors >= 5:
+                    _active_health_monitors.pop(user_id, None)
+                    return
+                await asyncio.sleep(2.0)
+            except Exception as e:
+                logger.debug(f"Live /health monitor stopped on error: {e}")
                 _active_health_monitors.pop(user_id, None)
                 return
     except asyncio.CancelledError:
@@ -850,8 +909,8 @@ async def _run_health_monitor_loop(user_id: int, chat_id: int, message_id: int, 
 
 
 @router.message(Command("health"))
-async def cmd_health(message: Message):
-    """Owner-only live text RAM & CPU monitor that auto-stops on any other command."""
+async def cmd_health(message: Message, bot: Optional[Bot] = None):
+    """Owner-only live 3D text RAM & CPU monitor with inline Stop button and auto-stop on any command."""
     if not message.from_user:
         return
     user = message.from_user
@@ -860,7 +919,7 @@ async def cmd_health(message: Message):
             await reply_command(message, "🚫 Access denied. Bot Owner privileges required.")
         return
 
-    bot = getattr(message, "bot", None)
+    bot = bot or getattr(message, "bot", None)
     if bot is None:
         return
 
@@ -870,7 +929,8 @@ async def cmd_health(message: Message):
 
     snap = collect_runtime_metrics()
     text = _format_live_health_text(snap, tick=1, active=True)
-    sent = await reply_command(message, text, parse_mode="HTML")
+    stop_kb = get_health_stop_keyboard(user.id)
+    sent = await reply_command(message, text, parse_mode="HTML", reply_markup=stop_kb)
     msg_id = getattr(sent, "message_id", None)
     if not isinstance(msg_id, int):
         return
@@ -887,6 +947,32 @@ async def cmd_health(message: Message):
     }
     _active_health_monitors[user.id] = entry
     entry["task"] = asyncio.create_task(_run_health_monitor_loop(user.id, chat_id, msg_id, bot))
+
+
+@router.callback_query(F.data.startswith("health_stop:"))
+async def on_health_stop_callback(callback: CallbackQuery):
+    """Stop the owner's live /health ticker when the inline Stop Monitoring button is clicked."""
+    if not callback.from_user:
+        return
+    user = callback.from_user
+    if not is_super_admin(user.id, getattr(user, "username", None)):
+        await callback.answer("🚫 Bot Owner only.", show_alert=True)
+        return
+    parts = (callback.data or "").split(":", 1)
+    target_id = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else user.id
+    if target_id != user.id:
+        await callback.answer("🚫 Only the monitor owner can stop it.", show_alert=True)
+        return
+    stopped = await stop_health_monitor(user.id, reason="Stopped by button")
+    if stopped:
+        await callback.answer("🛑 Live monitoring stopped.")
+    else:
+        if callback.message:
+            try:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+        await callback.answer("ℹ️ Monitor already stopped.")
 
 @router.callback_query(F.data.startswith("admin:"))
 async def on_admin_callback(callback: CallbackQuery):

@@ -578,12 +578,17 @@ async def test_owner_live_health_monitor_and_auto_stop_on_command(tmp_path, monk
         await admin_handlers.cmd_health(owner_msg)
         assert admin_handlers.has_active_health_monitor(owner_id) is True
         initial_text = owner_msg.answer.await_args.args[0]
-        assert "RAM:" in initial_text and "CPU:" in initial_text and "Tick #1" in initial_text
+        initial_kb = owner_msg.answer.await_args.kwargs.get("reply_markup")
+        assert initial_kb is not None
+        assert initial_kb.inline_keyboard[0][0].callback_data == f"health_stop:{owner_id}"
+        assert "RAM" in initial_text and "CPU" in initial_text and "Tick #1" in initial_text
+        assert "╔" in initial_text and "╝" in initial_text and "<pre>" in initial_text
 
         await asyncio.sleep(0.05)
         assert bot.edit_message_text.await_count >= 2
         tick_texts = [c.kwargs["text"] for c in bot.edit_message_text.await_args_list]
-        assert any("Tick #2" in t and "RAM:" in t and "CPU:" in t for t in tick_texts)
+        assert any("Tick #2" in t and "RAM" in t and "CPU" in t for t in tick_texts)
+        assert bot.edit_message_text.await_args_list[-1].kwargs.get("reply_markup") is not None
 
         # 3. Running ANY other /command via AuthMiddleware stops live updates immediately
         auth_mw = AuthMiddleware()
@@ -601,12 +606,41 @@ async def test_owner_live_health_monitor_and_auto_stop_on_command(tmp_path, monk
         assert res == "handled"
         next_handler.assert_awaited_once()
         assert admin_handlers.has_active_health_monitor(owner_id) is False
-        assert "STOPPED" in bot.edit_message_text.await_args_list[-1].kwargs["text"]
+        last_stop_kw = bot.edit_message_text.await_args_list[-1].kwargs
+        assert "STOPPED" in last_stop_kw["text"]
+        assert last_stop_kw.get("reply_markup") is None
 
         # Verify no more edits arrive after stopping
         edits_at_stop = bot.edit_message_text.await_count
         await asyncio.sleep(0.04)
         assert bot.edit_message_text.await_count == edits_at_stop
+
+        # 4. Restart /health and verify inline Stop Monitoring button rejects non-owners and stops for owner
+        from aiogram.types import CallbackQuery
+        await admin_handlers.cmd_health(owner_msg)
+        assert admin_handlers.has_active_health_monitor(owner_id) is True
+
+        non_owner_cb = MagicMock(spec=CallbackQuery)
+        non_owner_cb.from_user = MagicMock(id=other_id, username="random_player")
+        non_owner_cb.data = f"health_stop:{owner_id}"
+        non_owner_cb.answer = AsyncMock()
+        await admin_handlers.on_health_stop_callback(non_owner_cb)
+        assert admin_handlers.has_active_health_monitor(owner_id) is True
+        assert "Owner" in non_owner_cb.answer.await_args.args[0]
+
+        owner_cb = MagicMock(spec=CallbackQuery)
+        owner_cb.from_user = owner_msg.from_user
+        owner_cb.data = f"health_stop:{owner_id}"
+        owner_cb.message = sent_msg
+        owner_cb.answer = AsyncMock()
+        await admin_handlers.on_health_stop_callback(owner_cb)
+        assert admin_handlers.has_active_health_monitor(owner_id) is False
+        last_btn_stop_kw = bot.edit_message_text.await_args_list[-1].kwargs
+        assert "Stopped by button" in last_btn_stop_kw["text"]
+        assert last_btn_stop_kw.get("reply_markup") is None
+        edits_after_btn = bot.edit_message_text.await_count
+        await asyncio.sleep(0.04)
+        assert bot.edit_message_text.await_count == edits_after_btn
     finally:
         await admin_handlers.stop_health_monitor(owner_id, reason="cleanup")
         AuthMiddleware._seen_users.pop(owner_id, None)

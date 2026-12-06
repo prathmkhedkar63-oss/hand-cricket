@@ -1464,3 +1464,57 @@ def test_hard_fair_bot_ai_patterns_and_idle_render_cache_clear():
     assert clear_idle_render_caches(idle_seconds=9999.0) is False
     assert clear_idle_render_caches(idle_seconds=0.0) is True
     assert _cached_bg_surface.cache_info().currsize == 0
+
+
+@pytest.mark.asyncio
+async def test_fast_ram_cleanup_pipeline_and_post_match_reclaim(tmp_path):
+    import asyncio
+    import io
+    from unittest.mock import patch
+    from PIL import Image
+    from database.json_manager import JSONDatabaseManager
+    from bot.services.game_service import GameService
+    from bot.services.media_service import MediaService
+    from bot.services.system_metrics import perform_ram_cleanup
+    from game_engine.scoreboard_image import ScoreboardImageGenerator, _cached_bg_surface, clear_render_caches
+
+    iso_db = JSONDatabaseManager(data_dir=tmp_path / "fast_ram")
+    iso_db._set_cache("active_matches", {"m_live": {"status": "in_progress"}})
+    iso_db._set_cache("matches", {"m_done": {"status": "completed"}})
+    iso_db._set_cache("statistics", {"1": {"total_runs": 10}})
+    iso_db._set_cache("settings", {"bot_enabled": True})
+
+    # 1. evict_table frees single table; evict_idle_caches preserves active_matches & settings
+    assert iso_db.evict_table("statistics") is True
+    assert "statistics" not in iso_db._cache
+    iso_db.evict_idle_caches(max_idle_seconds=0.0)
+    assert "matches" not in iso_db._cache
+    assert "active_matches" in iso_db._cache
+    assert "settings" in iso_db._cache
+
+    # 2. Async offloaded avatar thumbnail encoder produces valid 80x80 JPEG bytes
+    src_img = Image.new("RGB", (160, 160), (20, 120, 220))
+    buf = io.BytesIO()
+    src_img.save(buf, format="JPEG")
+    thumb = await asyncio.to_thread(MediaService._encode_avatar_thumb, buf.getvalue())
+    assert thumb.startswith(b"\xff\xd8\xff")
+    with Image.open(io.BytesIO(thumb)) as decoded:
+        assert decoded.size == (80, 80)
+
+    # 3. Soft-watermark perform_ram_cleanup & MediaService.prune_caches reclaim idle PIL surfaces immediately
+    clear_render_caches()
+    ScoreboardImageGenerator.render_solo_lobby_card("RamSweep")
+    assert _cached_bg_surface.cache_info().currsize >= 1
+    with patch("database.json_manager.db", iso_db):
+        res = perform_ram_cleanup(soft_watermark_mb=1.0)
+    assert res["over_watermark"] is True
+    assert _cached_bg_surface.cache_info().currsize == 0
+
+    # 4. Post-match delayed cleanup fires quickly and leaves caches clear
+    ScoreboardImageGenerator.render_solo_lobby_card("PostMatch")
+    assert _cached_bg_surface.cache_info().currsize >= 1
+    GameService.schedule_post_match_cleanup(delay_seconds=0.02)
+    task = GameService._post_cleanup_task
+    assert task is not None
+    await task
+    assert _cached_bg_surface.cache_info().currsize == 0

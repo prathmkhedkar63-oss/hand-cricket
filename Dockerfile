@@ -18,7 +18,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MALLOC_ARENA_MAX=2 \
     MALLOC_MMAP_THRESHOLD_=65536 \
     MALLOC_TRIM_THRESHOLD_=65536 \
-    MALLOC_CONF="dirty_decay_ms:5000,muzzy_decay_ms:5000" \
+    MALLOC_CONF="dirty_decay_ms:1000,muzzy_decay_ms:1000" \
     LD_PRELOAD=/usr/local/lib/libjemalloc.so.2
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

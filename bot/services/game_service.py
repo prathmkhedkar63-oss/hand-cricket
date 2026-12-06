@@ -312,7 +312,7 @@ class GameService:
                 await asyncio.sleep(max(0.0, delay_seconds))
                 from bot.services.system_metrics import perform_ram_cleanup
 
-                perform_ram_cleanup(aggressive=False, render_idle_seconds=max(1.0, delay_seconds - 0.5))
+                perform_ram_cleanup(aggressive=False, render_idle_seconds=max(0.0, delay_seconds * 0.5))
             except asyncio.CancelledError:
                 return
             except Exception as e:
