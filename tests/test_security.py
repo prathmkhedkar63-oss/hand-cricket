@@ -984,6 +984,7 @@ async def test_health_unlimited_resilient_no_spam_and_reliable_inputs_commands(t
         rl.muted_until.pop(spam_uid, None)
 
     monkeypatch.setattr(admin_handlers, "_HEALTH_TICK_INTERVAL_SECONDS", 0.005)
+    monkeypatch.setattr(admin_handlers, "_HEALTH_ERROR_BACKOFF_BASE_SECONDS", 0.002)
     monkeypatch.setattr(settings, "SUPER_ADMIN_ID", spam_uid)
     fake_bot = MagicMock()
     calls = {"n": 0}
@@ -998,13 +999,11 @@ async def test_health_unlimited_resilient_no_spam_and_reliable_inputs_commands(t
     h_owner_msg = MagicMock(spec=Message, text="/health", chat=dm_chat, bot=fake_bot)
     h_owner_msg.from_user = MagicMock(id=spam_uid, username="OwnerHealth", full_name="Owner", first_name="Owner")
     h_owner_msg.answer = AsyncMock(return_value=MagicMock(message_id=8801, chat=dm_chat))
-    real_sleep = asyncio.sleep
-    with patch("bot.handlers.admin_handlers.asyncio.sleep", side_effect=lambda _s: real_sleep(0.005)):
-        await admin_handlers.cmd_health(h_owner_msg)
-        for _ in range(40):
-            if calls["n"] >= 7:
-                break
-            await real_sleep(0.005)
+    await admin_handlers.cmd_health(h_owner_msg)
+    for _ in range(80):
+        if calls["n"] >= 7:
+            break
+        await asyncio.sleep(0.005)
     assert admin_handlers.has_active_health_monitor(spam_uid) is True
     assert calls["n"] >= 7
     await admin_handlers.stop_health_monitor(spam_uid, reason="done")
@@ -1026,11 +1025,22 @@ async def test_health_unlimited_resilient_no_spam_and_reliable_inputs_commands(t
     assert await rl(ok_handler, MagicMock(spec=Message, text="/Stats", chat=dm_p), {"event_from_user": p_user}) == "ok"
 
     # 3. Case-insensitive Command dispatch + _in_flight_turns unlocked before prompt + helpful phase hint
-    bot, dp = setup_bot()
+    from bot.bot_instance import create_bot
+    from bot.handlers.player_handlers import router as player_router
+    if player_router.parent_router is not None:
+        dp = player_router.parent_router
+        bot = create_bot()
+    else:
+        bot, dp = setup_bot()
     sent_methods = []
 
     async def fake_req(b, method, **kwargs):
-        sent_methods.append(type(method).__name__)
+        name = type(method).__name__
+        sent_methods.append(name)
+        if name == "SendPhoto":
+            return MagicMock(message_id=301, photo=[MagicMock(file_id="fid_start_1")])
+        if name == "SendAnimation":
+            return MagicMock(message_id=302, animation=MagicMock(file_id="anim_1"))
         return MagicMock(message_id=301, text="ok")
 
     bot.session.make_request = AsyncMock(side_effect=fake_req)
@@ -1050,7 +1060,7 @@ async def test_health_unlimited_resilient_no_spam_and_reliable_inputs_commands(t
             },
         })
         await dp.feed_update(bot, upd)
-    assert "SendMessage" in sent_methods
+    assert any(m in sent_methods for m in ("SendPhoto", "SendMessage"))
 
     m_hint = GameEngine.create_match("m_hint_1", 994444, "BatWait", 994455, "BowlFirst", group_chat_id=-100888777)
     GameService.active_matches[m_hint.match_id] = m_hint

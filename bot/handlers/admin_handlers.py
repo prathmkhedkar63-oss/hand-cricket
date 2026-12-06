@@ -267,6 +267,7 @@ def _get_process_ram_mb() -> Optional[float]:
 
 _HEALTH_TICK_INTERVAL_SECONDS: float = 0.5
 _HEALTH_MAX_TICKS: Optional[int] = None
+_HEALTH_ERROR_BACKOFF_BASE_SECONDS: float = 2.0
 _active_health_monitors: dict[int, dict] = {}
 
 
@@ -906,7 +907,8 @@ async def _run_health_monitor_loop(user_id: int, chat_id: int, message_id: int, 
                 )
                 transient_errors = 0
             except TelegramRetryAfter as e:
-                await asyncio.sleep(float(getattr(e, "retry_after", 2.0)) + 0.5)
+                wait_s = min(float(getattr(e, "retry_after", 2.0)) + 0.5, max(0.05, _HEALTH_ERROR_BACKOFF_BASE_SECONDS * 30.0))
+                await asyncio.sleep(wait_s)
                 next_tick_at = time.monotonic() + _HEALTH_TICK_INTERVAL_SECONDS
             except TelegramForbiddenError:
                 _active_health_monitors.pop(user_id, None)
@@ -920,15 +922,15 @@ async def _run_health_monitor_loop(user_id: int, chat_id: int, message_id: int, 
                     _active_health_monitors.pop(user_id, None)
                     return
                 logger.warning(f"Transient /health monitor BadRequest (continuing): {e}")
-                await asyncio.sleep(2.0)
+                await asyncio.sleep(_HEALTH_ERROR_BACKOFF_BASE_SECONDS)
                 next_tick_at = time.monotonic() + _HEALTH_TICK_INTERVAL_SECONDS
             except (TelegramNetworkError, asyncio.TimeoutError, OSError):
                 transient_errors += 1
-                await asyncio.sleep(min(10.0, 2.0 * transient_errors))
+                await asyncio.sleep(min(10.0, _HEALTH_ERROR_BACKOFF_BASE_SECONDS * transient_errors))
                 next_tick_at = time.monotonic() + _HEALTH_TICK_INTERVAL_SECONDS
             except Exception as e:
                 logger.warning(f"Transient /health monitor error (continuing): {e}", exc_info=True)
-                await asyncio.sleep(2.0)
+                await asyncio.sleep(_HEALTH_ERROR_BACKOFF_BASE_SECONDS)
                 next_tick_at = time.monotonic() + _HEALTH_TICK_INTERVAL_SECONDS
     except asyncio.CancelledError:
         return
