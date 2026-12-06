@@ -24,12 +24,40 @@ class MediaService:
     _file_id_cache: Dict[str, str] = {}
     _video_file_id_cache: Dict[str, str] = {}
     _video_path_cache: Dict[str, Optional[Path]] = {}
+    _chat_backoff_until: Dict[int, float] = {}
     _hydrated_bot_id: Optional[int] = None
     _bg_persist_tasks: set = set()
     _avatar_cache: "OrderedDict[int, Tuple[float, Optional[bytes]]]" = OrderedDict()
-    MAX_AVATAR_CACHE: int = 32
-    AVATAR_TTL_SECONDS: int = 900  # 15 minutes
-    NEGATIVE_AVATAR_TTL_SECONDS: int = 300  # 5 minutes
+    MAX_AVATAR_CACHE: int = 24
+    AVATAR_TTL_SECONDS: int = 300  # 5 minutes
+    NEGATIVE_AVATAR_TTL_SECONDS: int = 120  # 2 minutes
+
+    @classmethod
+    def _is_chat_backed_off(cls, chat_id: Optional[int]) -> bool:
+        if not isinstance(chat_id, int):
+            return False
+        until = cls._chat_backoff_until.get(chat_id, 0.0)
+        if until <= 0.0:
+            return False
+        if time.monotonic() < until:
+            return True
+        cls._chat_backoff_until.pop(chat_id, None)
+        return False
+
+    @classmethod
+    def _record_retry_after(cls, chat_id: Optional[int], exc: Exception) -> bool:
+        if type(exc).__name__ != "TelegramRetryAfter":
+            return False
+        retry_after = min(15.0, max(1.0, float(getattr(exc, "retry_after", 3.0) or 3.0)))
+        if isinstance(chat_id, int):
+            cls._chat_backoff_until[chat_id] = max(cls._chat_backoff_until.get(chat_id, 0.0), time.monotonic() + retry_after)
+            if len(cls._chat_backoff_until) > 128:
+                now_m = time.monotonic()
+                stale = [cid for cid, ts in cls._chat_backoff_until.items() if ts <= now_m]
+                for cid in stale:
+                    cls._chat_backoff_until.pop(cid, None)
+        logger.warning(f"Telegram 429 RetryAfter ({retry_after:.1f}s) for chat {chat_id}; pausing outgoing media briefly.")
+        return True
     _dm_verified: "OrderedDict[Tuple[int, int], float]" = OrderedDict()
     MAX_DM_VERIFIED: int = 256
     DM_VERIFIED_TTL_SECONDS: int = 900  # 15 minutes
@@ -76,8 +104,8 @@ class MediaService:
         return True
 
     @classmethod
-    def prune_caches(cls, force_gc: bool = False) -> int:
-        """Evicts expired/excess cached avatar thumbnails and optionally runs gc.collect()."""
+    def prune_caches(cls, force_gc: bool = False, render_idle_seconds: float = 45.0) -> int:
+        """Evicts expired/excess cached avatar thumbnails & idle PIL caches, optionally running gc.collect()."""
         now = time.time()
         removed = 0
         expired = [
@@ -87,7 +115,8 @@ class MediaService:
         for uid in expired:
             cls._avatar_cache.pop(uid, None)
             removed += 1
-        while len(cls._avatar_cache) > cls.MAX_AVATAR_CACHE:
+        avatar_cap = 12 if force_gc else cls.MAX_AVATAR_CACHE
+        while len(cls._avatar_cache) > avatar_cap:
             cls._avatar_cache.popitem(last=False)
             removed += 1
         if len(cls._file_id_cache) > 256:
@@ -105,13 +134,23 @@ class MediaService:
                 removed += 1
         if len(cls._video_file_id_cache) > 256:
             cls._video_file_id_cache.clear()
-        if force_gc or removed > 0:
+        if cls._chat_backoff_until:
+            now_m = time.monotonic()
+            stale_cb = [cid for cid, ts in cls._chat_backoff_until.items() if ts <= now_m]
+            for cid in stale_cb:
+                cls._chat_backoff_until.pop(cid, None)
+        cleared_pil = False
+        try:
             if force_gc:
-                try:
-                    from game_engine.scoreboard_image import clear_render_caches
-                    clear_render_caches()
-                except Exception:
-                    pass
+                from game_engine.scoreboard_image import clear_render_caches
+                clear_render_caches()
+                cleared_pil = True
+            else:
+                from game_engine.scoreboard_image import clear_idle_render_caches
+                cleared_pil = clear_idle_render_caches(render_idle_seconds)
+        except Exception:
+            pass
+        if force_gc or cleared_pil or removed > 0:
             gc.collect()
         return removed
 
@@ -175,6 +214,24 @@ class MediaService:
         except RuntimeError:
             pass
 
+    @staticmethod
+    def _encode_avatar_thumb(raw: bytes) -> bytes:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as im:
+            try:
+                im.draft("RGB", (80, 80))
+            except Exception:
+                pass
+            rgb = im.convert("RGB").resize((80, 80), Image.Resampling.BILINEAR)
+            out = io.BytesIO()
+            try:
+                rgb.save(out, format="JPEG", quality=75, optimize=False)
+                return out.getvalue()
+            finally:
+                out.close()
+                rgb.close()
+
     @classmethod
     async def get_user_avatar_bytes(cls, bot: Optional[Bot], user_id: int) -> Optional[bytes]:
         """Fetches & caches a tiny 80x80 JPEG avatar thumbnail (<5 KB) in bounded RAM."""
@@ -210,14 +267,7 @@ class MediaService:
             if not raw:
                 return None
 
-            from PIL import Image
-            with Image.open(io.BytesIO(raw)) as im:
-                rgb = im.convert("RGB").resize((80, 80), Image.Resampling.BILINEAR)
-                out = io.BytesIO()
-                rgb.save(out, format="JPEG", quality=75, optimize=False)
-                thumb = out.getvalue()
-                out.close()
-                rgb.close()
+            thumb = await asyncio.to_thread(cls._encode_avatar_thumb, raw)
 
             cls._avatar_cache[user_id] = (now, thumb)
             cls._avatar_cache.move_to_end(user_id)
@@ -274,6 +324,8 @@ class MediaService:
         Sends an image + caption to a chat using cached file_id when available.
         Falls back cleanly to plain text if image is missing or send_photo fails.
         """
+        if cls._is_chat_backed_off(chat_id):
+            return None
         await cls._ensure_file_ids_hydrated(bot)
         img_path = cls.IMAGES.get(image_key)
         cached_id = cls._file_id_cache.get(image_key)
@@ -305,6 +357,8 @@ class MediaService:
                             pass
                     return msg
                 except Exception as e:
+                    if cls._record_retry_after(chat_id, e):
+                        return None
                     if isinstance(photo, str):
                         cls._file_id_cache.pop(image_key, None)
                     logger.warning(f"send_photo fallback to text ({image_key}): {e}")
@@ -359,6 +413,8 @@ class MediaService:
         Delivers an in-memory generated JPEG directly to Telegram without storing it
         on disk or in the database. Falls back to plain text if send_photo fails.
         """
+        if cls._is_chat_backed_off(chat_id):
+            return None
         safe_cap, overflow = cls._safe_html_caption(caption)
         rkw = cls._reply_kwargs(reply_to_message_id)
         try:
@@ -383,6 +439,8 @@ class MediaService:
                     logger.warning(f"Overflow caption send error ({filename}): {ov_err}")
             return msg
         except Exception as e:
+            if cls._record_retry_after(chat_id, e):
+                return None
             logger.warning(f"send_generated_image fallback to text ({filename}): {e}")
             return await bot.send_message(
                 chat_id=chat_id,
@@ -419,6 +477,8 @@ class MediaService:
         via send_animation (plays inline like a GIF) with send_video & text fallback.
         Caches Telegram file_id per filename for zero-bandwidth reuse.
         """
+        if cls._is_chat_backed_off(chat_id):
+            return None
         await cls._ensure_file_ids_hydrated(bot)
         rkw = cls._reply_kwargs(reply_to_message_id)
         candidates = cls.VIDEOS.get(video_key, [])
@@ -460,6 +520,8 @@ class MediaService:
                                 cls._schedule_persist_file_id(bot, "vid", filename, path, fid)
                         return msg
                     except Exception as e:
+                        if cls._record_retry_after(chat_id, e):
+                            return None
                         if isinstance(media, str):
                             cls._video_file_id_cache.pop(filename, None)
                         logger.debug(f"{sender} fallback ({filename}): {e}")

@@ -613,3 +613,121 @@ async def test_owner_live_health_monitor_and_auto_stop_on_command(tmp_path, monk
         AuthMiddleware._seen_user_records.pop(owner_id, None)
         from bot.services.media_service import MediaService
         MediaService.invalidate_dm_verified(bot, owner_id)
+
+
+@pytest.mark.asyncio
+async def test_dm_ball_antispam_tier1_tier2_retry_backoff_and_lean_auth(tmp_path):
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from aiogram.exceptions import TelegramRetryAfter
+    from aiogram.types import CallbackQuery, Message
+    from bot.middlewares.auth_middleware import AuthMiddleware
+    from bot.middlewares.rate_limit_middleware import RateLimitMiddleware
+    from bot.services.game_service import GameService
+    from bot.services.media_service import MediaService
+    from bot.handlers.game_handlers import on_private_typed_input
+    from database.json_manager import JSONDatabaseManager
+    from game_engine.bot_ai import BotPsychologyEngine
+
+    # 1. DM digit flood mute fires at 6 digits & stays silent on subsequent spammed inputs
+    rl = RateLimitMiddleware(limit_seconds=0.0, dm_digit_limit_seconds=0.0, dm_digit_flood_count=6, flood_window=5.0, mute_seconds=10.0)
+    ok_handler = AsyncMock(return_value="ok")
+    dm_chat = MagicMock(id=88101, type="private")
+    dm_user = MagicMock(id=88101)
+    for _ in range(5):
+        m = MagicMock(spec=Message, text="6", chat=dm_chat)
+        m.reply = AsyncMock()
+        assert await rl(ok_handler, m, {"event_from_user": dm_user}) == "ok"
+    m6 = MagicMock(spec=Message, text="6", chat=dm_chat)
+    m6.reply = AsyncMock()
+    assert await rl(ok_handler, m6, {"event_from_user": dm_user}) is None
+    m6.reply.assert_awaited_once()
+    m7 = MagicMock(spec=Message, text="6", chat=dm_chat)
+    m7.reply = AsyncMock()
+    assert await rl(ok_handler, m7, {"event_from_user": dm_user}) is None
+    m7.reply.assert_not_awaited()  # Silent drop while muted
+
+    # Default RateLimitMiddleware enforces 0.45s gap on rapid DM copy-paste digits while fast-pacing groups (0.12s)
+    prod_rl = RateLimitMiddleware()
+    fast_dm_user = MagicMock(id=88109)
+    assert await prod_rl(ok_handler, MagicMock(spec=Message, text="6", chat=dm_chat), {"event_from_user": fast_dm_user}) == "ok"
+    assert await prod_rl(ok_handler, MagicMock(spec=Message, text="6", chat=dm_chat), {"event_from_user": fast_dm_user}) is None
+
+    # 2. Heavy callback cooldown + Per-Group shared /score throttle
+    cb_rl = RateLimitMiddleware(limit_seconds=0.0, heavy_cb_cooldown=2.5, heavy_cmd_cooldown=2.0)
+    cb1 = MagicMock(spec=CallbackQuery, data="hub:card", message=MagicMock(chat=dm_chat))
+    cb1.answer = AsyncMock()
+    assert await cb_rl(ok_handler, cb1, {"event_from_user": MagicMock(id=88102)}) == "ok"
+    cb2 = MagicMock(spec=CallbackQuery, data="hub:card", message=MagicMock(chat=dm_chat))
+    cb2.answer = AsyncMock()
+    assert await cb_rl(ok_handler, cb2, {"event_from_user": MagicMock(id=88102)}) is None
+    cb2.answer.assert_awaited_once()
+
+    grp_chat = MagicMock(id=-1009911, type="supergroup")
+    g_cmd1 = MagicMock(spec=Message, text="/score", chat=grp_chat)
+    g_cmd1.reply = AsyncMock()
+    assert await cb_rl(ok_handler, g_cmd1, {"event_from_user": MagicMock(id=88103)}) == "ok"
+    g_cmd2 = MagicMock(spec=Message, text="/score", chat=grp_chat)
+    g_cmd2.reply = AsyncMock()
+    assert await cb_rl(ok_handler, g_cmd2, {"event_from_user": MagicMock(id=88104)}) is None
+    g_cmd2.reply.assert_awaited_once()
+
+    # 3. Overlapping in-flight turn in DM AI match drops silently without reply clutter & single warning per ball
+    match = GameEngine.create_match(
+        "m_spam_dm_1", 88201, "SpamTester",
+        BotPsychologyEngine.BOT_USER_ID, BotPsychologyEngine.BOT_USERNAME,
+        group_chat_id=88201, max_balls=12,
+    )
+    GameEngine.record_bowler_choice(match, BotPsychologyEngine.BOT_USER_ID, 4)
+    GameService.active_matches[match.match_id] = match
+    GameService._refresh_match_indexes(match)
+    GameService._in_flight_turns.add(match.match_id)
+    try:
+        spam_turn_msg = MagicMock(spec=Message, text="6", chat=MagicMock(id=88201, type="private"))
+        spam_turn_msg.from_user = MagicMock(id=88201)
+        spam_turn_msg.react = AsyncMock()
+        spam_turn_msg.reply = AsyncMock()
+        await on_private_typed_input(spam_turn_msg, MagicMock())
+        spam_turn_msg.reply.assert_not_awaited()
+    finally:
+        GameService._in_flight_turns.discard(match.match_id)
+
+    try:
+        # Non-digit typo warns once per delivery, drops repeated typos in same ball
+        typo1 = MagicMock(spec=Message, text="abc", chat=MagicMock(id=88201, type="private"))
+        typo1.from_user = MagicMock(id=88201)
+        typo1.reply = AsyncMock(return_value=MagicMock(message_id=10))
+        typo2 = MagicMock(spec=Message, text="xyz", chat=MagicMock(id=88201, type="private"))
+        typo2.from_user = MagicMock(id=88201)
+        typo2.reply = AsyncMock(return_value=MagicMock(message_id=11))
+        await on_private_typed_input(typo1, MagicMock())
+        await on_private_typed_input(typo2, MagicMock())
+        typo1.reply.assert_awaited_once()
+        typo2.reply.assert_not_awaited()
+    finally:
+        GameService.cleanup_match_cache(match.match_id)
+
+    # 4. MediaService TelegramRetryAfter pauses outgoing sends for chat without text fallback storm
+    bot_429 = AsyncMock()
+    bot_429.send_photo = AsyncMock(side_effect=TelegramRetryAfter(method=MagicMock(), message="Flood", retry_after=4))
+    bot_429.send_message = AsyncMock()
+    try:
+        res = await MediaService.send_generated_image(bot_429, -100771, b"jpg", "card.jpg", "cap")
+        assert res is None
+        bot_429.send_message.assert_not_awaited()
+        assert MediaService._is_chat_backed_off(-100771) is True
+    finally:
+        MediaService._chat_backoff_until.pop(-100771, None)
+
+    # 5. AuthMiddleware compact _seen_users avoids keeping full user dicts in _seen_user_records
+    iso_db = JSONDatabaseManager(data_dir=tmp_path / "lean_auth")
+    auth_mw = AuthMiddleware()
+    u_obj = MagicMock(id=712999, username="lean_u", full_name="Lean U", first_name="Lean")
+    ev = MagicMock(spec=Message, chat=MagicMock(id=712999, type="private"), text="/stats")
+    try:
+        with patch("bot.middlewares.auth_middleware.db", iso_db), \
+             patch("bot.services.stats_service.db", iso_db):
+            assert await auth_mw(ok_handler, ev, {"event_from_user": u_obj}) == "ok"
+            assert 712999 not in AuthMiddleware._seen_user_records
+    finally:
+        AuthMiddleware._seen_users.pop(712999, None)

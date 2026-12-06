@@ -67,18 +67,18 @@ class AuthMiddleware(BaseMiddleware):
     _known_groups: set = set()
     _groups_hydrated: bool = False
     _groups_db_id: int = 0
-    _seen_users: "OrderedDict[int, Tuple[float, Tuple[str, str]]]" = OrderedDict()
-    _seen_user_records: Dict[int, Dict[str, Any]] = {}
+    _seen_users: "OrderedDict[int, Tuple[float, Tuple[str, str], bool]]" = OrderedDict()
+    _seen_user_records: Dict[int, Dict[str, Any]] = {}  # Kept empty for external test compat
     _users_ver: Tuple[int, int] = (-1, -1)
     _settings_ver: Tuple[int, int] = (-1, -1)
     _bot_enabled_cached: bool = True
-    MAX_SEEN_USERS: int = 320
+    MAX_SEEN_USERS: int = 160
     SEEN_USER_TTL: float = 900.0
 
     @classmethod
     def prune_expired(cls, now: Optional[float] = None) -> None:
         ts_now = now if now is not None else time.time()
-        expired = [uid for uid, (ts, _) in cls._seen_users.items() if ts_now - ts > cls.SEEN_USER_TTL]
+        expired = [uid for uid, (ts, _, _) in cls._seen_users.items() if ts_now - ts > cls.SEEN_USER_TTL]
         for uid in expired:
             cls._seen_users.pop(uid, None)
             cls._seen_user_records.pop(uid, None)
@@ -128,13 +128,18 @@ class AuthMiddleware(BaseMiddleware):
             user_info = None
             if cached_seen and (now - cached_seen[0]) < AuthMiddleware.SEEN_USER_TTL and cached_seen[1] == seen_key:
                 if u_ver_key is not None and u_ver_key == AuthMiddleware._users_ver:
-                    user_info = AuthMiddleware._seen_user_records.get(user.id)
+                    user_info = {
+                        "user_id": user.id,
+                        "username": user.username,
+                        "first_name": full_or_first,
+                        "is_banned": bool(cached_seen[2]),
+                    }
                 if user_info is None:
                     users_map = await db.load("users")
                     user_info = users_map.get(str(user.id))
                     if user_info is not None and has_ver and "users" in cache_map:
                         AuthMiddleware._users_ver = (cur_db_id, ver_fn("users"))
-                        AuthMiddleware._seen_user_records[user.id] = user_info
+                        AuthMiddleware._seen_users[user.id] = (cached_seen[0], seen_key, bool(user_info.get("is_banned")))
                 if user_info is not None:
                     AuthMiddleware._seen_users.move_to_end(user.id)
 
@@ -144,14 +149,12 @@ class AuthMiddleware(BaseMiddleware):
                     username=user.username,
                     first_name=full_or_first
                 )
-                AuthMiddleware._seen_users[user.id] = (now, seen_key)
-                AuthMiddleware._seen_user_records[user.id] = user_info
+                AuthMiddleware._seen_users[user.id] = (now, seen_key, bool(user_info.get("is_banned")))
                 if has_ver and "users" in cache_map:
                     AuthMiddleware._users_ver = (cur_db_id, ver_fn("users"))
                 AuthMiddleware._seen_users.move_to_end(user.id)
                 while len(AuthMiddleware._seen_users) > AuthMiddleware.MAX_SEEN_USERS:
-                    old_uid, _ = AuthMiddleware._seen_users.popitem(last=False)
-                    AuthMiddleware._seen_user_records.pop(old_uid, None)
+                    AuthMiddleware._seen_users.popitem(last=False)
             if user_info.get("is_banned"):
                 if isinstance(event, CallbackQuery):
                     await event.answer("🚫 Your account has been banned from this bot.", show_alert=True)

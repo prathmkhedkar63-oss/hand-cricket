@@ -10,6 +10,14 @@ from typing import Any, Dict, Optional, Tuple
 
 _BYTES_PER_MB = 1024.0 * 1024.0
 _CORES = max(1, os.cpu_count() or 1)
+_LIBC = None
+if sys.platform.startswith("linux"):
+    try:
+        import ctypes as _linux_ctypes
+
+        _LIBC = _linux_ctypes.CDLL("libc.so.6")
+    except Exception:
+        _LIBC = None
 
 if sys.platform == "win32":
     import ctypes
@@ -153,4 +161,65 @@ def collect_runtime_metrics(
         "turn_timers": turn_timers,
         "avatar_cache": avatar_cache,
         "gc_counts": gc.get_count(),
+    }
+
+
+def trim_os_memory() -> None:
+    """Collect Python garbage and return freed heap pages to Linux OS cleanly."""
+    gc.collect()
+    if _LIBC is not None:
+        try:
+            _LIBC.malloc_trim(0)
+        except Exception:
+            pass
+
+
+def perform_ram_cleanup(
+    aggressive: bool = False,
+    soft_watermark_mb: float = 250.0,
+    render_idle_seconds: float = 45.0,
+) -> Dict[str, Any]:
+    """Unified fast RAM sweep shared by background worker and post-match cleanup."""
+    from database.json_manager import db
+    from bot.services.game_service import GameService
+    from bot.services.media_service import MediaService
+    from bot.services.solo_tournament_service import SoloTournamentService
+    from bot.middlewares.auth_middleware import AuthMiddleware
+    from bot.middlewares.rate_limit_middleware import RateLimitMiddleware
+    from bot.handlers.player_handlers import _active_tosses
+    from game_engine.scoreboard_image import clear_idle_render_caches
+
+    now = time.time()
+    is_idle = not GameService.active_matches and not SoloTournamentService._running_countdowns
+    ram_mb, _ = get_process_memory_mb()
+    over_watermark = bool(ram_mb is not None and ram_mb >= soft_watermark_mb)
+    force = bool(aggressive or is_idle or over_watermark)
+    eff_render_idle = min(render_idle_seconds, 20.0) if over_watermark else render_idle_seconds
+
+    pruned = MediaService.prune_caches(force_gc=force, render_idle_seconds=eff_render_idle)
+    cleared_pil = force or clear_idle_render_caches(eff_render_idle)
+
+    evicted = db.evict_cold_caches()
+    if force:
+        evicted += db._evict_tables(["matches"])
+    idle_ttl = 30.0 if over_watermark else (60.0 if (is_idle or aggressive) else 120.0)
+    evicted += db.evict_idle_caches(idle_ttl)
+
+    RateLimitMiddleware.prune_all(now)
+    SoloTournamentService.prune_stale(1800.0)
+    AuthMiddleware.prune_expired(now)
+    stale_toss = [k for k, v in _active_tosses.items() if now - v.get("created_at", 0) > 300]
+    for k in stale_toss:
+        _active_tosses.pop(k, None)
+
+    if force or evicted > 0 or pruned > 0 or cleared_pil or stale_toss:
+        trim_os_memory()
+
+    return {
+        "is_idle": is_idle,
+        "over_watermark": over_watermark,
+        "ram_mb": ram_mb,
+        "evicted": evicted,
+        "pruned": pruned,
+        "cleared_pil": cleared_pil,
     }

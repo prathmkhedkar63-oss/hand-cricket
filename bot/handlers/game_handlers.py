@@ -5,6 +5,18 @@ from game_engine.models import MatchStatus
 
 router = Router(name="game_handlers")
 
+
+async def _send_once_per_turn_hint(message: Message, target_match, text: str) -> None:
+    """Sends at most one invalid-input hint per delivery to avoid spam bounce loops."""
+    cur_inn = target_match.second_innings if target_match.current_innings == 2 else target_match.first_innings
+    turn_key = (target_match.current_innings, cur_inn.balls if cur_inn else 0)
+    if GameService._warned_turn_keys.get(target_match.match_id) == turn_key:
+        return
+    GameService._warned_turn_keys[target_match.match_id] = turn_key
+    err_msg = await message.reply(text)
+    GameService.track_transient(target_match.match_id, message.chat.id, err_msg)
+
+
 # 1. PRIVATE CHAT TYPED INPUT (Bowling in DM, or Batting in a DM /challenge_bot match)
 @router.message(F.chat.type == "private", F.text, ~F.text.startswith("/"))
 async def on_private_typed_input(message: Message, bot: Bot):
@@ -28,31 +40,33 @@ async def on_private_typed_input(message: Message, bot: Bot):
     # Validate numeric input
     if not raw.isdigit():
         role_label = "bowl" if bowl_match else "bat"
-        err_msg = await message.reply(
-            f"⚠️ Invalid input! Please type a valid number between {target_match.min_number} and {target_match.max_number} to {role_label}."
+        await _send_once_per_turn_hint(
+            message,
+            target_match,
+            f"⚠️ Invalid input! Please type a valid number between {target_match.min_number} and {target_match.max_number} to {role_label}.",
         )
-        GameService.track_transient(target_match.match_id, message.chat.id, err_msg)
         return
 
     number = int(raw)
     if number < target_match.min_number or number > target_match.max_number:
-        err_msg = await message.reply(
-            f"⚠️ Out of range! Numbers must be between {target_match.min_number} and {target_match.max_number}."
+        await _send_once_per_turn_hint(
+            message,
+            target_match,
+            f"⚠️ Out of range! Numbers must be between {target_match.min_number} and {target_match.max_number}.",
         )
-        GameService.track_transient(target_match.match_id, message.chat.id, err_msg)
         return
 
     if bowl_match:
         success, msg = await GameService.handle_bowler_delivery(
             bowl_match.match_id, user_id, number, bot, source_message=message
         )
-        if not success:
+        if not success and msg:
             await message.reply(f"⚠️ {msg}")
     else:
         success, msg = await GameService.handle_batsman_shot(
             dm_bat_match.match_id, user_id, number, bot, source_message=message
         )
-        if not success:
+        if not success and msg:
             await message.reply(f"⚠️ {msg}")
 
 # 2. GROUP CHAT TYPED INPUT (Batsman typing in group)
@@ -97,22 +111,24 @@ async def on_group_typed_input(message: Message, bot: Bot):
     if not raw.isdigit():
         if " " in raw:
             return
-        err_msg = await message.reply(
-            f"⚠️ Invalid input! Type a number between {target_match.min_number} and {target_match.max_number} to play your shot."
+        await _send_once_per_turn_hint(
+            message,
+            target_match,
+            f"⚠️ Invalid input! Type a number between {target_match.min_number} and {target_match.max_number} to play your shot.",
         )
-        GameService.track_transient(target_match.match_id, chat_id, err_msg)
         return
 
     number = int(raw)
     if number < target_match.min_number or number > target_match.max_number:
-        err_msg = await message.reply(
-            f"⚠️ Out of range! Batting numbers must be between {target_match.min_number} and {target_match.max_number}."
+        await _send_once_per_turn_hint(
+            message,
+            target_match,
+            f"⚠️ Out of range! Batting numbers must be between {target_match.min_number} and {target_match.max_number}.",
         )
-        GameService.track_transient(target_match.match_id, chat_id, err_msg)
         return
 
     success, msg = await GameService.handle_batsman_shot(
         target_match.match_id, user_id, number, bot, source_message=message
     )
-    if not success:
+    if not success and msg:
         await message.reply(f"⚠️ {msg}")

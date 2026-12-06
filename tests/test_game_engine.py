@@ -1423,3 +1423,44 @@ def test_inter_fonts_smooth_avatars_medallion_podium_and_2col_keyboards():
         get_match_end_keyboard(),
     ):
         assert max(len(row) for row in kb.inline_keyboard) <= 2
+
+
+def test_hard_fair_bot_ai_patterns_and_idle_render_cache_clear():
+    from game_engine.bot_ai import BotPsychologyEngine
+    from game_engine.scoreboard_image import (
+        ScoreboardImageGenerator,
+        _cached_bg_surface,
+        clear_idle_render_caches,
+        clear_render_caches,
+    )
+
+    # 1. Anti-macro repeat punishment: 4+ consecutive identical shots get heavily countered
+    repeat_bowls = [
+        BotPsychologyEngine.choose_bowling_number(human_bat_history=[6, 6, 6, 6], balls_played=4)
+        for _ in range(40)
+    ]
+    assert repeat_bowls.count(6) >= 26
+
+    # 2. Cycle & ladder detection stay varied yet accurately track transitions
+    cyc_bowls = [
+        BotPsychologyEngine.choose_bowling_number(human_bat_history=[2, 6, 2, 6, 2, 6], balls_played=6)
+        for _ in range(40)
+    ]
+    assert cyc_bowls.count(2) >= 10
+
+    # 3. Batting AI avoids obvious repeated bowler trap (4 consecutive 5s) while staying randomized
+    smart_bats = [
+        BotPsychologyEngine.choose_batting_number(human_bowl_history=[5, 5, 5, 5], balls_played=4)
+        for _ in range(40)
+    ]
+    assert smart_bats.count(5) <= 4
+    assert len(set(smart_bats)) > 1
+
+    # 4. clear_idle_render_caches clears heavy PIL bitmaps cleanly after idle window
+    clear_render_caches()
+    m = GameEngine.create_match("m_idle_pil", 1, "P1", 2, "P2")
+    ScoreboardImageGenerator.render_solo_lobby_card("Test")
+    assert _cached_bg_surface.cache_info().currsize >= 1
+    assert clear_idle_render_caches(idle_seconds=9999.0) is False
+    assert clear_idle_render_caches(idle_seconds=0.0) is True
+    assert _cached_bg_surface.cache_info().currsize == 0

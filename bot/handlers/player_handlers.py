@@ -33,6 +33,8 @@ router = Router(name="player_handlers")
 
 # Bounded in-memory toss state: toss_id -> dict
 _active_tosses: dict = {}
+# Guards duplicate lobby/match creation on rapid double-clicks or command bursts
+_pending_launches: set = set()
 
 
 async def _show_or_edit(callback: CallbackQuery, text: str, reply_markup=None):
@@ -185,7 +187,8 @@ async def cmd_start(message: Message, bot: Bot):
 @router.callback_query(F.data == "menu:start_solo")
 async def on_menu_start_solo(callback: CallbackQuery, bot: Bot):
     chat_id = callback.message.chat.id
-    if await has_active_group_session(chat_id):
+    launch_key = ("solo", chat_id)
+    if launch_key in _pending_launches or await has_active_group_session(chat_id):
         await callback.answer("⚠️ A game or tournament is already active in this group!", show_alert=True)
         return
 
@@ -200,74 +203,83 @@ async def on_menu_start_solo(callback: CallbackQuery, bot: Bot):
         )
         return
 
-    await callback.answer("⚡ Launching Solo Arena!", show_alert=False)
-
-    t_id = f"solo_{uuid.uuid4().hex[:6]}"
-    t_name = f"Solo Arena #{t_id[-4:]}"
-
-    # Create solo tournament in this group
-    await TournamentService.create_tournament(
-        tournament_id=t_id,
-        name=t_name,
-        description="Automated 120s solo tournament (1-6)",
-        mode="solo",
-        group_chat_id=chat_id,
-        creator_id=user.id,
-        max_balls=36
-    )
-
-    # Auto-register creator
-    await TournamentService.register_player(t_id, user.id, username)
-
-    # Launch 120-second countdown (sends the single announcement + Join/Withdraw/Force Start keyboard)
-    await SoloTournamentService.start_countdown(t_id, bot, chat_id)
+    _pending_launches.add(launch_key)
     try:
-        await callback.message.delete()
-    except Exception:
-        pass
+        await callback.answer("⚡ Launching Solo Arena!", show_alert=False)
+
+        t_id = f"solo_{uuid.uuid4().hex[:6]}"
+        t_name = f"Solo Arena #{t_id[-4:]}"
+
+        # Create solo tournament in this group
+        await TournamentService.create_tournament(
+            tournament_id=t_id,
+            name=t_name,
+            description="Automated 120s solo tournament (1-6)",
+            mode="solo",
+            group_chat_id=chat_id,
+            creator_id=user.id,
+            max_balls=36
+        )
+
+        # Auto-register creator
+        await TournamentService.register_player(t_id, user.id, username)
+
+        # Launch 120-second countdown (sends the single announcement + Join/Withdraw/Force Start keyboard)
+        await SoloTournamentService.start_countdown(t_id, bot, chat_id)
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+    finally:
+        _pending_launches.discard(launch_key)
 
 @router.callback_query(F.data == "menu:start_tourn")
 async def on_menu_start_tourn(callback: CallbackQuery, bot: Bot):
     chat_id = callback.message.chat.id
-    if await has_active_group_session(chat_id):
+    launch_key = ("tourn", chat_id)
+    if launch_key in _pending_launches or await has_active_group_session(chat_id):
         await callback.answer("⚠️ A game or tournament is already active in this group!", show_alert=True)
         return
 
     user = callback.from_user
     username = resolve_player_name(user)
 
-    t_id = f"tourn_{uuid.uuid4().hex[:6]}"
-    t_name = f"Championship Trophy #{t_id[-4:]}"
-
-    # Create host tournament in this group (host not yet claimed)
-    await TournamentService.create_tournament(
-        tournament_id=t_id,
-        name=t_name,
-        description="Host-managed Team A vs Team B tournament",
-        mode="host",
-        group_chat_id=chat_id,
-        creator_id=user.id,
-        host_id=None,
-        max_balls=36
-    )
-
-    await callback.answer("Host Tournament created! Claim host role below.", show_alert=False)
+    _pending_launches.add(launch_key)
     try:
-        await callback.message.delete()
-    except Exception:
-        pass
+        t_id = f"tourn_{uuid.uuid4().hex[:6]}"
+        t_name = f"Championship Trophy #{t_id[-4:]}"
 
-    # Present [I AM THE HOST] button cleanly (no internal IDs, no @ pings)
-    from bot.services.media_service import MediaService
-    keyboard = get_claim_host_keyboard(t_id)
-    text = (
-        f"🏆 <b>JPL CRICKET BOT • HOST TOURNAMENT</b>\n\n"
-        f"🏆 <b>{html.escape(str(t_name))}</b>\n"
-        f"Mode: <b>Team A vs Team B</b>\n"
-        f"Created by: <b>{html.escape(username.lstrip('@'))}</b>\n\n"
-        f"👉 <i>Tap below to claim host controls:</i>"
-    )
-    await MediaService.send_with_image(bot, chat_id, "match_start", text, reply_markup=keyboard)
+        # Create host tournament in this group (host not yet claimed)
+        await TournamentService.create_tournament(
+            tournament_id=t_id,
+            name=t_name,
+            description="Host-managed Team A vs Team B tournament",
+            mode="host",
+            group_chat_id=chat_id,
+            creator_id=user.id,
+            host_id=None,
+            max_balls=36
+        )
+
+        await callback.answer("Host Tournament created! Claim host role below.", show_alert=False)
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+
+        # Present [I AM THE HOST] button cleanly (no internal IDs, no @ pings)
+        from bot.services.media_service import MediaService
+        keyboard = get_claim_host_keyboard(t_id)
+        text = (
+            f"🏆 <b>JPL CRICKET BOT • HOST TOURNAMENT</b>\n\n"
+            f"🏆 <b>{html.escape(str(t_name))}</b>\n"
+            f"Mode: <b>Team A vs Team B</b>\n"
+            f"Created by: <b>{html.escape(username.lstrip('@'))}</b>\n\n"
+            f"👉 <i>Tap below to claim host controls:</i>"
+        )
+        await MediaService.send_with_image(bot, chat_id, "match_start", text, reply_markup=keyboard)
+    finally:
+        _pending_launches.discard(launch_key)
 
 @router.callback_query(F.data == "menu:cancel")
 async def on_menu_cancel(callback: CallbackQuery):
@@ -816,37 +828,44 @@ async def cmd_challenge_bot(message: Message, bot: Bot):
                 await reply_command(message, "⚠️ You already have an active match in this chat!")
                 return
 
-    # Optional overs argument (default 2 overs = 12 balls)
-    args = (message.text or "").split()
-    overs = 2
-    if len(args) > 1 and args[1].isdigit():
-        overs = max(1, min(10, int(args[1])))
+    launch_key = ("bot", chat_id, user.id)
+    if launch_key in _pending_launches:
+        return
+    _pending_launches.add(launch_key)
+    try:
+        # Optional overs argument (default 2 overs = 12 balls)
+        args = (message.text or "").split()
+        overs = 2
+        if len(args) > 1 and args[1].isdigit():
+            overs = max(1, min(10, int(args[1])))
 
-    match_id = f"bot1v1_{uuid.uuid4().hex[:6]}"
-    # Randomize who bats first
-    if random.choice([True, False]):
-        p1_id, p1_name = user.id, username
-        p2_id, p2_name = BotPsychologyEngine.BOT_USER_ID, BotPsychologyEngine.BOT_USERNAME
-    else:
-        p1_id, p1_name = BotPsychologyEngine.BOT_USER_ID, BotPsychologyEngine.BOT_USERNAME
-        p2_id, p2_name = user.id, username
+        match_id = f"bot1v1_{uuid.uuid4().hex[:6]}"
+        # Randomize who bats first
+        if random.choice([True, False]):
+            p1_id, p1_name = user.id, username
+            p2_id, p2_name = BotPsychologyEngine.BOT_USER_ID, BotPsychologyEngine.BOT_USERNAME
+        else:
+            p1_id, p1_name = BotPsychologyEngine.BOT_USER_ID, BotPsychologyEngine.BOT_USERNAME
+            p2_id, p2_name = user.id, username
 
-    await GameService.start_new_match(
-        match_id=match_id,
-        player1_id=p1_id,
-        player1_username=p1_name,
-        player2_id=p2_id,
-        player2_username=p2_name,
-        group_chat_id=chat_id,
-        bot=bot,
-        tournament_id=None,
-        round_name=f"1v1 vs Bot ({overs} Ov)",
-        max_balls=overs * 6,
-        wickets=1,
-        mode="host",
-        min_number=0,
-        max_number=6,
-    )
+        await GameService.start_new_match(
+            match_id=match_id,
+            player1_id=p1_id,
+            player1_username=p1_name,
+            player2_id=p2_id,
+            player2_username=p2_name,
+            group_chat_id=chat_id,
+            bot=bot,
+            tournament_id=None,
+            round_name=f"1v1 vs Bot ({overs} Ov)",
+            max_balls=overs * 6,
+            wickets=1,
+            mode="host",
+            min_number=0,
+            max_number=6,
+        )
+    finally:
+        _pending_launches.discard(launch_key)
 
 @router.message(Command("score"))
 async def cmd_live_score(message: Message, bot: Bot):
@@ -1297,6 +1316,10 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
         return
 
     if action == "challenge_bot":
+        launch_key = ("bot", chat.id, user.id)
+        if launch_key in _pending_launches:
+            await callback.answer()
+            return
         if is_group:
             if not await MediaService.ensure_dm_open(bot, user.id):
                 bot_uname = GameService._get_bot_username(bot).lstrip("@")
@@ -1314,22 +1337,26 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
                     await callback.answer("⚠️ You already have an active match in this chat!", show_alert=True)
                     return
         from game_engine.bot_ai import BotPsychologyEngine
-        match_id = f"bot_{uuid.uuid4().hex[:8]}"
-        await callback.answer("🤖 Starting 1v1 vs Smart Bot!")
-        await GameService.start_new_match(
-            match_id=match_id,
-            player1_id=user.id,
-            player1_username=username,
-            player2_id=BotPsychologyEngine.BOT_USER_ID,
-            player2_username=BotPsychologyEngine.BOT_USERNAME,
-            group_chat_id=chat.id,
-            bot=bot,
-            max_balls=36,
-            wickets=1,
-            mode="host",
-            min_number=0,
-            max_number=6
-        )
+        _pending_launches.add(launch_key)
+        try:
+            match_id = f"bot_{uuid.uuid4().hex[:8]}"
+            await callback.answer("🤖 Starting 1v1 vs Smart Bot!")
+            await GameService.start_new_match(
+                match_id=match_id,
+                player1_id=user.id,
+                player1_username=username,
+                player2_id=BotPsychologyEngine.BOT_USER_ID,
+                player2_username=BotPsychologyEngine.BOT_USERNAME,
+                group_chat_id=chat.id,
+                bot=bot,
+                max_balls=36,
+                wickets=1,
+                mode="host",
+                min_number=0,
+                max_number=6
+            )
+        finally:
+            _pending_launches.discard(launch_key)
         return
 
     await callback.answer()

@@ -38,8 +38,38 @@ class GameService:
     _last_prompt_msg_id: Dict[str, int] = {}
     # Transient timer reminders ("15s left") & typo hints auto-deleted when turns resolve
     _transient_msgs: Dict[str, List[Tuple[int, int]]] = {}
+    # In-flight turn guard + AI DM reaction throttle + single-warning typo tracking
+    _in_flight_turns: set = set()
+    _last_busy_react_ts: Dict[str, float] = {}
+    _bot_prompt_ready_at: Dict[str, float] = {}
+    _warned_turn_keys: Dict[str, Tuple[int, int]] = {}
+    _post_cleanup_task: Optional[asyncio.Task] = None
     TURN_TIMEOUT_SECONDS: int = 60
     POSITIVE_REACTIONS: List[str] = ["🔥", "⚡", "👏", "👍", "🎉", "💯", "🤩"]
+
+    @classmethod
+    async def _try_enter_turn(cls, match: MatchState, actor_id: int, source_message: Optional[Message]) -> bool:
+        """Atomically acquires the turn slot for a match; silently drops overlapping burst spam."""
+        mid = match.match_id
+        now = time.monotonic()
+        is_dm_bot = bool(
+            source_message is not None
+            and match.group_chat_id == actor_id
+            and (match.player1_id < 0 or match.player2_id < 0)
+        )
+        busy = (mid in cls._in_flight_turns) or (
+            is_dm_bot and (now - cls._bot_prompt_ready_at.get(mid, 0.0)) < 0.35
+        )
+        if busy:
+            if source_message is not None and (now - cls._last_busy_react_ts.get(mid, 0.0)) >= 2.0:
+                cls._last_busy_react_ts[mid] = now
+                try:
+                    await source_message.react([ReactionTypeEmoji(emoji="⏳")])
+                except Exception:
+                    pass
+            return False
+        cls._in_flight_turns.add(mid)
+        return True
 
     @classmethod
     async def react_positive(cls, message: Message):
@@ -152,6 +182,10 @@ class GameService:
         cls._bot_last_shot.pop(match_id, None)
         cls._last_prompt_msg_id.pop(match_id, None)
         cls._transient_msgs.pop(match_id, None)
+        cls._in_flight_turns.discard(match_id)
+        cls._last_busy_react_ts.pop(match_id, None)
+        cls._bot_prompt_ready_at.pop(match_id, None)
+        cls._warned_turn_keys.pop(match_id, None)
         MediaService.prune_caches()
 
     @classmethod
@@ -261,6 +295,39 @@ class GameService:
                     filtered_parts = [p for p in parts_db if not (isinstance(p, dict) and p.get("tournament_id") in pruned_tids)]
                     await db.save("participants", filtered_parts)
         db.evict_cold_caches()
+        cls.schedule_post_match_cleanup()
+
+    @classmethod
+    def schedule_post_match_cleanup(cls, delay_seconds: float = 5.0) -> None:
+        """Schedule a coalesced RAM trim right after match completion instead of waiting minutes."""
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if cls._post_cleanup_task and not cls._post_cleanup_task.done():
+            cls._post_cleanup_task.cancel()
+
+        async def _worker() -> None:
+            try:
+                await asyncio.sleep(max(0.0, delay_seconds))
+                from bot.services.system_metrics import perform_ram_cleanup
+
+                perform_ram_cleanup(aggressive=False, render_idle_seconds=max(1.0, delay_seconds - 0.5))
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                logger.debug(f"Post-match cleanup error: {e}")
+
+        task = running_loop.create_task(_worker())
+        cls._post_cleanup_task = task
+
+        def _clear_ref(done_task: asyncio.Task) -> None:
+            if cls._post_cleanup_task is done_task:
+                cls._post_cleanup_task = None
+
+        task.add_done_callback(_clear_ref)
+        if hasattr(db, "_evict_tables"):
+            db._evict_tables(["matches"])
 
     @classmethod
     def start_turn_timer(cls, match_id: str, role: str, bot: Bot, timeout_seconds: Optional[int] = None):
@@ -669,7 +736,7 @@ class GameService:
                 min_num=match.min_number,
                 max_num=match.max_number
             )
-            await cls.handle_bowler_delivery(match.match_id, bowler_id, bot_num, bot)
+            await cls.handle_bowler_delivery(match.match_id, bowler_id, bot_num, bot, _internal_ai=True)
             return
 
         score_info = f"{current_inn.runs}/{current_inn.wickets} (Ball {current_inn.balls + 1})" if current_inn else "0/0"
@@ -722,6 +789,9 @@ class GameService:
             tasks.append(_send_group_prompt())
         await asyncio.gather(*tasks)
 
+        if match.group_chat_id == bowler_id and (match.player1_id < 0 or match.player2_id < 0):
+            cls._bot_prompt_ready_at[match.match_id] = time.monotonic()
+
         cls.start_turn_timer(match.match_id, "bowler", bot)
 
     @classmethod
@@ -744,7 +814,7 @@ class GameService:
                 max_num=match.max_number
             )
             cls._bot_last_shot[match.match_id] = bot_num
-            await cls.handle_batsman_shot(match.match_id, batsman_id, bot_num, bot)
+            await cls.handle_batsman_shot(match.match_id, batsman_id, bot_num, bot, _internal_ai=True)
             return
 
         if match.group_chat_id:
@@ -767,6 +837,8 @@ class GameService:
                 cls._delete_last_prompt(match.match_id, match.group_chat_id, bot),
                 _send_bat_prompt(),
             )
+            if match.group_chat_id == batsman_id and (match.player1_id < 0 or match.player2_id < 0):
+                cls._bot_prompt_ready_at[match.match_id] = time.monotonic()
         cls.start_turn_timer(match.match_id, "batsman", bot)
 
     @classmethod
@@ -777,14 +849,33 @@ class GameService:
         number: int,
         bot: Bot,
         source_message: Optional[Message] = None,
+        _internal_ai: bool = False,
     ) -> Tuple[bool, str]:
         match = await cls.get_match(match_id)
         if not match:
             return False, "Match not found."
+        if not _internal_ai and not await cls._try_enter_turn(match, bowler_id, source_message):
+            return False, ""
+        try:
+            return await cls._process_bowler_delivery(match, bowler_id, number, bot, source_message)
+        finally:
+            if not _internal_ai:
+                cls._in_flight_turns.discard(match_id)
 
+    @classmethod
+    async def _process_bowler_delivery(
+        cls,
+        match: MatchState,
+        bowler_id: int,
+        number: int,
+        bot: Bot,
+        source_message: Optional[Message] = None,
+    ) -> Tuple[bool, str]:
+        match_id = match.match_id
         success, msg = GameEngine.record_bowler_choice(match, bowler_id, number)
         if not success:
             return False, msg
+        cls._warned_turn_keys.pop(match_id, None)
 
         if bowler_id != BotPsychologyEngine.BOT_USER_ID and (
             match.player1_id == BotPsychologyEngine.BOT_USER_ID or match.player2_id == BotPsychologyEngine.BOT_USER_ID
@@ -885,11 +976,29 @@ class GameService:
         number: int,
         bot: Bot,
         source_message: Optional[Message] = None,
+        _internal_ai: bool = False,
     ) -> Tuple[bool, str]:
         match = await cls.get_match(match_id)
         if not match:
             return False, "Match not found."
+        if not _internal_ai and not await cls._try_enter_turn(match, batsman_id, source_message):
+            return False, ""
+        try:
+            return await cls._process_batsman_shot(match, batsman_id, number, bot, source_message)
+        finally:
+            if not _internal_ai:
+                cls._in_flight_turns.discard(match_id)
 
+    @classmethod
+    async def _process_batsman_shot(
+        cls,
+        match: MatchState,
+        batsman_id: int,
+        number: int,
+        bot: Bot,
+        source_message: Optional[Message] = None,
+    ) -> Tuple[bool, str]:
+        match_id = match.match_id
         old_innings = match.current_innings
         prev_bat_id = match.current_batsman_id
         prev_bat_uname = match.current_batsman_username
@@ -901,6 +1010,7 @@ class GameService:
         success, msg, ball = GameEngine.record_batsman_choice(match, batsman_id, number)
         if not success:
             return False, msg
+        cls._warned_turn_keys.pop(match_id, None)
 
         if batsman_id != BotPsychologyEngine.BOT_USER_ID and (
             match.player1_id == BotPsychologyEngine.BOT_USER_ID or match.player2_id == BotPsychologyEngine.BOT_USER_ID

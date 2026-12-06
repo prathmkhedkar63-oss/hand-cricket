@@ -8,11 +8,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-import ctypes
 import gc
 import logging
 import os
-import time
 from aiogram import Bot
 from config.settings import settings
 from database.json_manager import db
@@ -124,50 +122,33 @@ async def keep_alive_worker():
             logger.debug(f"Keep-alive ping failed: {e}")
         await asyncio.sleep(600)  # Every 10 minutes (keeps Render free tier awake)
 
-_LIBC = None
-if sys.platform.startswith("linux"):
-    try:
-        _LIBC = ctypes.CDLL("libc.so.6")
-    except Exception:
-        _LIBC = None
-
-
 def _trim_process_memory() -> None:
     """Runs garbage collection and returns freed heap pages to the OS on Linux."""
-    gc.collect()
-    if _LIBC is not None:
-        try:
-            _LIBC.malloc_trim(0)
-        except Exception:
-            pass
+    from bot.services.system_metrics import trim_os_memory
+
+    trim_os_memory()
+
 
 async def memory_cleanup_worker():
-    """Periodically prunes cold/idle DB, avatar, PIL surface, toss, and middleware caches for 512MB RAM."""
-    from bot.services.game_service import GameService
-    from bot.services.media_service import MediaService
-    from bot.middlewares.auth_middleware import AuthMiddleware
-    from bot.middlewares.rate_limit_middleware import RateLimitMiddleware
-    from bot.handlers.player_handlers import _active_tosses
+    """Adaptive background memory cleaner: sweeps in 30s during bursts/high RAM, relaxes to 90s when idle."""
+    from bot.services.system_metrics import perform_ram_cleanup
+
+    idle_streak = 0
+    sleep_secs = 30.0
     while True:
-        await asyncio.sleep(300)  # Every 5 minutes
+        await asyncio.sleep(sleep_secs)
         try:
-            now = time.time()
-            is_idle = not GameService.active_matches and not SoloTournamentService._running_countdowns
-            MediaService.prune_caches(force_gc=is_idle)
-            db.evict_cold_caches()
-            db.evict_idle_caches(180.0 if is_idle else 300.0)
-            RateLimitMiddleware.prune_all(now)
-            SoloTournamentService.prune_stale(3600.0)
-
-            # Prune expired seen-user cache and stale coin tosses
-            AuthMiddleware.prune_expired(now)
-            stale_toss = [k for k, v in _active_tosses.items() if now - v.get("created_at", 0) > 300]
-            for k in stale_toss:
-                _active_tosses.pop(k, None)
-
-            _trim_process_memory()
+            res = perform_ram_cleanup(aggressive=False)
+            did_work = res["over_watermark"] or res["evicted"] > 0 or res["pruned"] > 0 or res["cleared_pil"]
+            if not res["is_idle"] or did_work:
+                idle_streak = 0
+                sleep_secs = 30.0
+            else:
+                idle_streak += 1
+                sleep_secs = 45.0 if idle_streak == 1 else 90.0
         except Exception as e:
             logger.debug(f"Memory cleanup error: {e}")
+            sleep_secs = 45.0
 
 async def main():
     # Cap default thread pool executor to save thread stack/glibc arena RAM on 0.1 vCPU containers

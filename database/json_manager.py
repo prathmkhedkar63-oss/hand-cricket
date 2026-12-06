@@ -87,16 +87,21 @@ class JSONDatabaseManager:
         self._cache_access[table] = time.monotonic()
         return data
 
-    def _evict_tables(self, tables) -> int:
+    def _evict_tables(self, tables, clear_digest: bool = False) -> int:
         removed = 0
         for tbl in list(tables):
             if tbl in self._cache:
                 self._cache.pop(tbl, None)
                 self._cache_access.pop(tbl, None)
-                self._last_written_digest.pop(tbl, None)
+                if clear_digest:
+                    self._last_written_digest.pop(tbl, None)
                 self._table_versions[tbl] = self._table_versions.get(tbl, 0) + 1
                 removed += 1
         return removed
+
+    def evict_table(self, table: str) -> bool:
+        """Immediately evict a single table from in-memory cache."""
+        return self._evict_tables((table,)) > 0
 
     def table_version(self, table: str) -> int:
         """Returns monotonic mutation/eviction version for a table (0 if unchanged)."""
@@ -115,10 +120,10 @@ class JSONDatabaseManager:
         """Evicts cold admin/log tables from in-memory cache so RAM stays lean on Render Free Tier."""
         return self._evict_tables(self.COLD_TABLES)
 
-    def evict_idle_caches(self, max_idle_seconds: float = 300.0) -> int:
+    def evict_idle_caches(self, max_idle_seconds: float = 90.0) -> int:
         """Evicts non-essential cached tables idle for at least max_idle_seconds."""
         now = time.monotonic()
-        exempt = {"settings"}
+        exempt = {"settings", "active_matches"}
         stale = [
             tbl
             for tbl in list(self._cache.keys())

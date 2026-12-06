@@ -1,6 +1,7 @@
 import io
 import math
 import re
+import time
 from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -161,8 +162,13 @@ def _clean_name(name: str, limit: int = 16) -> str:
     return clean[:limit] + ("..." if len(clean) > limit else "")
 
 
+_last_render_ts: float = 0.0
+
+
 def _to_jpeg_bytes(img: Image.Image, quality: int = 88, max_kb: int = 165) -> bytes:
     """Encode 720p image cleanly with 4:4:4 subsampling for sharp text & 3D glass highlights."""
+    global _last_render_ts
+    _last_render_ts = time.monotonic()
     rgb = img.convert("RGB")
     try:
         with io.BytesIO() as buf:
@@ -253,7 +259,7 @@ def _sheen_ramp_strip() -> Image.Image:
     return strip
 
 
-@lru_cache(maxsize=24)
+@lru_cache(maxsize=12)
 def _card_box_mask(bw: int, bh: int, radius: int, inset: int = 0) -> Image.Image:
     """Caches rounded-rectangle alpha masks for frequent card & stat-tile dimensions."""
     mask = Image.new("L", (bw, bh), 0)
@@ -266,7 +272,7 @@ def _card_box_mask(bw: int, bh: int, radius: int, inset: int = 0) -> Image.Image
     return mask
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=8)
 def _card_shadow_patch(bw: int, bh: int, squircle_r: int, pad: int, dy: int) -> Image.Image:
     """Caches Gaussian elevation drop shadows for identical card dimensions."""
     sw, sh_h = bw + pad * 2, bh + pad * 2
@@ -287,7 +293,7 @@ def _card_shadow_patch(bw: int, bh: int, squircle_r: int, pad: int, dy: int) -> 
         tiny_sh.close()
 
 
-@lru_cache(maxsize=12)
+@lru_cache(maxsize=8)
 def _card_chrome_patch(
     bw: int,
     bh: int,
@@ -327,7 +333,7 @@ def _card_chrome_patch(
     return clipped_sheen
 
 
-@lru_cache(maxsize=12)
+@lru_cache(maxsize=8)
 def _card_slab_patch(
     bw: int,
     bh: int,
@@ -344,22 +350,42 @@ def _card_slab_patch(
     return slab
 
 
+def _render_cache_fns():
+    return (
+        _cached_bg_surface,
+        _card_box_mask,
+        _card_shadow_patch,
+        _card_chrome_patch,
+        _card_slab_patch,
+        _trophy_icon_patch,
+        _ball_sprite_patch,
+        _coin_icon_patch,
+        _ai_crest_patch,
+        _wickets_icon_patch,
+        _over_layout_base,
+        _player_layout_base,
+        _avatar_circle_mask,
+        _center_medallion_patch,
+    )
+
+
 def clear_render_caches() -> None:
     """Frees cached PIL backdrop surfaces, masks, shadow, slab, layout, and sprite buffers on idle cleanup."""
-    _cached_bg_surface.cache_clear()
-    _card_box_mask.cache_clear()
-    _card_shadow_patch.cache_clear()
-    _card_chrome_patch.cache_clear()
-    _card_slab_patch.cache_clear()
-    _trophy_icon_patch.cache_clear()
-    _ball_sprite_patch.cache_clear()
-    _coin_icon_patch.cache_clear()
-    _ai_crest_patch.cache_clear()
-    _wickets_icon_patch.cache_clear()
-    _over_layout_base.cache_clear()
-    _player_layout_base.cache_clear()
-    _avatar_circle_mask.cache_clear()
-    _center_medallion_patch.cache_clear()
+    global _last_render_ts
+    for fn in _render_cache_fns():
+        fn.cache_clear()
+    _last_render_ts = 0.0
+
+
+def clear_idle_render_caches(idle_seconds: float = 45.0) -> bool:
+    """Flushes heavy cached PIL surfaces once card rendering has been idle for idle_seconds."""
+    if _last_render_ts <= 0.0:
+        return False
+    if (time.monotonic() - _last_render_ts) >= max(0.0, idle_seconds):
+        if any(fn.cache_info().currsize > 0 for fn in _render_cache_fns()):
+            clear_render_caches()
+            return True
+    return False
 
 
 def _apply_frosted_glass_backdrop(
