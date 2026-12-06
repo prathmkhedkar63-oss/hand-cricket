@@ -23,6 +23,85 @@ logging.basicConfig(
 )
 logger = logging.getLogger("main_runner")
 
+def build_lite_health_app(bot: Bot, dp, webhook_secret: str = ""):
+    """Create a zero-bloat aiohttp app serving `/health`, `/`, and Telegram webhooks without FastAPI."""
+    import json
+    from aiohttp import web
+    from aiogram.types import Update
+    from bot.services.system_metrics import build_health_payload
+
+    try:
+        import orjson as _orjson
+    except ImportError:
+        _orjson = None
+
+    app = web.Application()
+    prev_cpu = None
+    prev_wall = None
+    bg_tasks: set = set()
+    webhook_path = settings.WEBHOOK_PATH if settings.WEBHOOK_PATH.startswith("/") else f"/{settings.WEBHOOK_PATH}"
+
+    def _encode_json(obj) -> bytes:
+        if _orjson is not None:
+            return _orjson.dumps(obj)
+        return json.dumps(obj, separators=(",", ":")).encode("utf-8")
+
+    def _on_bg_done(task: asyncio.Task) -> None:
+        bg_tasks.discard(task)
+        try:
+            exc = task.exception()
+            if exc is not None:
+                logger.error(f"Unhandled webhook update error: {exc}", exc_info=exc)
+        except asyncio.CancelledError:
+            pass
+
+    async def _health_handler(_request):
+        nonlocal prev_cpu, prev_wall
+        payload, prev_cpu, prev_wall = build_health_payload(
+            storage="postgresql" if db.using_external_db else "json",
+            webhook_enabled=bool(getattr(bot, "_jpl_webhook_enabled", False)),
+            prev_cpu=prev_cpu,
+            prev_wall=prev_wall,
+        )
+        return web.Response(body=_encode_json(payload), content_type="application/json")
+
+    async def _webhook_handler(request):
+        if webhook_secret:
+            got = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+            if got != webhook_secret:
+                return web.Response(status=403, text="Forbidden")
+        raw = await request.read()
+        payload = _orjson.loads(raw) if _orjson is not None else json.loads(raw)
+        update = Update.model_validate(payload, context={"bot": bot})
+        task = asyncio.create_task(dp.feed_update(bot, update))
+        bg_tasks.add(task)
+        task.add_done_callback(_on_bg_done)
+        await asyncio.wait({task}, timeout=0.025)
+        return web.Response(body=b'{"ok":true}', content_type="application/json")
+
+    app.router.add_get("/", _health_handler)
+    app.router.add_get("/health", _health_handler)
+    app.router.add_post(webhook_path, _webhook_handler)
+    return app
+
+
+async def run_lite_health_server(bot: Bot, dp):
+    """Run lightweight `/health` + webhook HTTP listener reusing already-loaded aiohttp."""
+    from aiohttp import web
+
+    secret = settings.resolve_webhook_secret() if settings.resolve_webhook_url() else ""
+    lite_app = build_lite_health_app(bot, dp, webhook_secret=secret)
+    runner = web.AppRunner(lite_app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, host=settings.API_HOST, port=settings.API_PORT, backlog=32)
+    await site.start()
+    logger.info(f"Started Lite /health Server on {settings.API_HOST}:{settings.API_PORT}")
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+
+
 async def run_fastapi():
     import uvicorn
     from backend.main import app
@@ -56,12 +135,13 @@ async def run_bot(bot: Bot, dp):
     await GameService.recover_active_matches()
     await SoloTournamentService.recover_active_countdowns(bot)
 
-    webhook_url = settings.resolve_webhook_url() if settings.API_ENABLED else None
+    webhook_url = settings.resolve_webhook_url()
     used_updates = dp.resolve_used_update_types()
     if webhook_url:
-        from backend.main import app
         secret = settings.resolve_webhook_secret()
-        app.state.webhook_secret = secret
+        if settings.API_ENABLED:
+            from backend.main import app
+            app.state.webhook_secret = secret
         await asyncio.sleep(2)
         registered = False
         for attempt in range(1, 4):
@@ -72,7 +152,10 @@ async def run_bot(bot: Bot, dp):
                     allowed_updates=used_updates,
                     drop_pending_updates=False,
                 )
-                app.state.webhook_enabled = True
+                bot._jpl_webhook_enabled = True
+                if settings.API_ENABLED:
+                    from backend.main import app
+                    app.state.webhook_enabled = True
                 registered = True
                 logger.info(f"Telegram Webhook enabled: {webhook_url}")
                 break
@@ -83,6 +166,7 @@ async def run_bot(bot: Bot, dp):
             return
         logger.warning("Falling back to Telegram long polling after webhook registration failures.")
 
+    bot._jpl_webhook_enabled = False
     if settings.API_ENABLED:
         from backend.main import app
         app.state.webhook_enabled = False
@@ -161,8 +245,9 @@ async def main():
     ext_connected = await db.init_external_db()
     logger.info(f"Database ready (mode={'postgresql' if ext_connected else 'local_json'}).")
 
-    # 2. Setup Bot and conditionally attach to FastAPI state for Webhook + Admin Broadcast
+    # 2. Setup Bot and conditionally attach to FastAPI state for Full Admin API, else Lite /health Server
     bot, dp = setup_bot()
+    bot._jpl_webhook_enabled = bool(settings.resolve_webhook_url())
     if settings.API_ENABLED:
         from backend.main import app
         app.state.bot = bot
@@ -174,15 +259,15 @@ async def main():
     gc.freeze()
     gc.set_threshold(1200, 12, 12)
 
-    # 3. Concurrently run Bot, optional FastAPI Admin API, Keep-Alive Pinger, and Periodic RAM Cleanup
+    # 3. Concurrently run Bot, lightweight HTTP /health (or optional FastAPI), Keep-Alive Pinger, and RAM Cleanup
     from bot.services.game_service import GameService
+    web_server_task = run_fastapi() if settings.API_ENABLED else run_lite_health_server(bot, dp)
     tasks = [
+        web_server_task,
         run_bot(bot, dp),
         keep_alive_worker(),
         memory_cleanup_worker(),
     ]
-    if settings.API_ENABLED:
-        tasks.insert(0, run_fastapi())
     try:
         await asyncio.gather(*tasks)
     finally:

@@ -122,25 +122,15 @@ _health_prev_wall = None
 @app.get("/health", tags=["Health"])
 async def health_check():
     global _health_prev_cpu, _health_prev_wall
-    from bot.services.system_metrics import collect_runtime_metrics
+    from bot.services.system_metrics import build_health_payload
 
-    snap = collect_runtime_metrics(_health_prev_cpu, _health_prev_wall)
-    _health_prev_cpu = snap["cpu_time"]
-    _health_prev_wall = snap["wall_time"]
-    return {
-        "status": "healthy",
-        "storage": "postgresql" if db.using_external_db else "json",
-        "bot_mode": "webhook" if getattr(app.state, "webhook_enabled", False) else "polling",
-        "timestamp": time.time(),
-        "ram_mb": snap["ram_mb"],
-        "peak_ram_mb": snap["peak_ram_mb"],
-        "cpu_pct": snap["cpu_pct"],
-        "cpu_norm_pct": snap["cpu_norm_pct"],
-        "db_cached_tables": snap["db_cached_tables"],
-        "active_matches": snap["active_matches"],
-        "pending_balls": snap["pending_balls"],
-        "avatar_cache": snap["avatar_cache"],
-    }
+    payload, _health_prev_cpu, _health_prev_wall = build_health_payload(
+        storage="postgresql" if db.using_external_db else "json",
+        webhook_enabled=bool(getattr(app.state, "webhook_enabled", False)),
+        prev_cpu=_health_prev_cpu,
+        prev_wall=_health_prev_wall,
+    )
+    return payload
 
 # Mount admin panel static files if built
 admin_dist_path = Path(__file__).resolve().parent.parent / "admin_panel" / "dist"

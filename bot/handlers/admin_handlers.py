@@ -2,6 +2,7 @@ import asyncio
 import html
 import inspect
 import os
+import sys
 import time
 import uuid
 from typing import List, Optional
@@ -378,7 +379,12 @@ async def _build_system_health_report(bot: Optional[Bot] = None) -> str:
     """Performs a single lightweight health check across all bot, DB, API, engine, and asset subsystems."""
     from bot.services.game_service import GameService
     from bot.services.media_service import MediaService, VIDEOS_DIR
-    from backend.main import app
+
+    backend_mod = sys.modules.get("backend.main")
+    app = getattr(backend_mod, "app", None)
+    if app is None and settings.API_ENABLED:
+        from backend.main import app as _full_app
+        app = _full_app
 
     issues: List[str] = []
     sys_settings = await db.load("settings")
@@ -401,7 +407,10 @@ async def _build_system_health_report(bot: Optional[Bot] = None) -> str:
     else:
         tg_line = "✅ Bot Handler: Active"
 
-    webhook_active = bool(getattr(app.state, "webhook_enabled", False))
+    webhook_active = bool(
+        getattr(bot, "_jpl_webhook_enabled", False)
+        or (app is not None and getattr(app.state, "webhook_enabled", False))
+    )
     transport_line = (
         "✅ Transport: Render HTTPS Webhook"
         if webhook_active
@@ -432,16 +441,19 @@ async def _build_system_health_report(bot: Optional[Bot] = None) -> str:
     else:
         db_line = "✅ Database: Local Atomic JSON Active"
 
-    # 3. Web Admin API & Frontend
-    api_attached = getattr(app.state, "bot", None) is not None
-    dist_ready = (settings.BASE_DIR / "admin_panel" / "dist" / "index.html").exists()
-    web_parts = [
-        "API Linked" if api_attached else "API Standalone",
-        "UI Built" if dist_ready else "UI Not Built",
-    ]
-    web_line = f"{'✅' if dist_ready else '⚠️'} Web Panel & API: {' • '.join(web_parts)}"
-    if not dist_ready:
-        issues.append("Admin panel frontend dist/index.html missing")
+    # 3. Web Health Server / Optional Admin Panel API
+    if settings.API_ENABLED and app is not None:
+        api_attached = getattr(app.state, "bot", None) is not None
+        dist_ready = (settings.BASE_DIR / "admin_panel" / "dist" / "index.html").exists()
+        web_parts = [
+            "API Linked" if api_attached else "API Standalone",
+            "UI Built" if dist_ready else "UI Not Built",
+        ]
+        web_line = f"{'✅' if dist_ready else '⚠️'} Web Panel & API: {' • '.join(web_parts)}"
+        if not dist_ready:
+            issues.append("Admin panel frontend dist/index.html missing")
+    else:
+        web_line = "✅ Web Panel & API: Lite /health Active"
 
     # 4. Game Engine & Live Sessions
     from bot.services.system_metrics import collect_runtime_metrics

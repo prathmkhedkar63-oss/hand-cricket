@@ -229,3 +229,51 @@ async def test_api_reads_and_archives_active_matches_split():
         if mid in matches_disk:
             matches_disk.pop(mid, None)
             await db.save("matches", matches_disk)
+
+
+@pytest.mark.asyncio
+async def test_lite_health_server_and_zero_bloat_default():
+    from unittest.mock import AsyncMock, MagicMock
+    from aiogram import Bot
+    from aiohttp.test_utils import TestClient, TestServer
+    from scripts.run_all import build_lite_health_app
+
+    assert settings.API_ENABLED is False
+
+    bot = MagicMock(spec=Bot)
+    bot._jpl_webhook_enabled = True
+    dp = MagicMock()
+    dp.feed_update = AsyncMock(return_value=None)
+
+    lite_app = build_lite_health_app(bot, dp, webhook_secret="sec123")
+    async with TestClient(TestServer(lite_app)) as client:
+        res_health = await client.get("/health")
+        assert res_health.status == 200
+        health_json = await res_health.json()
+        assert health_json["status"] == "healthy"
+        assert "ram_mb" in health_json
+        assert "active_matches" in health_json
+
+        res_root = await client.get("/")
+        assert res_root.status == 200
+        root_json = await res_root.json()
+        assert root_json["status"] == "healthy"
+
+        webhook_path = settings.WEBHOOK_PATH or "/telegram/webhook"
+        res_forbidden = await client.post(
+            webhook_path,
+            json={"update_id": 1001},
+            headers={"X-Telegram-Bot-Api-Secret-Token": "wrong"},
+        )
+        assert res_forbidden.status == 403
+        dp.feed_update.assert_not_awaited()
+
+        res_ok = await client.post(
+            webhook_path,
+            json={"update_id": 1002},
+            headers={"X-Telegram-Bot-Api-Secret-Token": "sec123"},
+        )
+        assert res_ok.status == 200
+        assert await res_ok.json() == {"ok": True}
+        dp.feed_update.assert_awaited_once()
+

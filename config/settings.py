@@ -20,8 +20,8 @@ class Settings(BaseSettings):
     WEBHOOK_PATH: str = os.environ.get("WEBHOOK_PATH", "/telegram/webhook")
     WEBHOOK_SECRET: Optional[str] = os.environ.get("WEBHOOK_SECRET")
 
-    # Backend API
-    API_ENABLED: bool = os.environ.get("API_ENABLED", "true").strip().lower() not in {"0", "false", "no"}
+    # Backend API (default false -> runs zero-bloat built-in aiohttp /health & webhook server; set true for React Admin REST API)
+    API_ENABLED: bool = os.environ.get("API_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
     API_HOST: str = "0.0.0.0"
     API_PORT: int = int(os.environ.get("PORT", os.environ.get("API_PORT", 8000)))
     SECRET_KEY: str = "super-secret-jwt-key-change-this-in-production-1234567890"

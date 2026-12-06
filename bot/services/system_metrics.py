@@ -164,6 +164,31 @@ def collect_runtime_metrics(
     }
 
 
+def build_health_payload(
+    storage: str,
+    webhook_enabled: bool,
+    prev_cpu: Optional[float] = None,
+    prev_wall: Optional[float] = None,
+) -> Tuple[Dict[str, Any], float, float]:
+    """Build unified `/health` JSON response dict for both lite aiohttp and optional FastAPI."""
+    snap = collect_runtime_metrics(prev_cpu, prev_wall)
+    payload = {
+        "status": "healthy",
+        "storage": storage,
+        "bot_mode": "webhook" if webhook_enabled else "polling",
+        "timestamp": time.time(),
+        "ram_mb": snap["ram_mb"],
+        "peak_ram_mb": snap["peak_ram_mb"],
+        "cpu_pct": snap["cpu_pct"],
+        "cpu_norm_pct": snap["cpu_norm_pct"],
+        "db_cached_tables": snap["db_cached_tables"],
+        "active_matches": snap["active_matches"],
+        "pending_balls": snap["pending_balls"],
+        "avatar_cache": snap["avatar_cache"],
+    }
+    return payload, snap["cpu_time"], snap["wall_time"]
+
+
 def trim_os_memory() -> None:
     """Collect Python garbage and return freed heap pages to Linux OS cleanly."""
     gc.collect()
