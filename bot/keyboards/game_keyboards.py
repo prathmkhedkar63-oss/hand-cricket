@@ -42,7 +42,7 @@ def get_dm_start_keyboard() -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(text="🏅 Leaderboard", callback_data="lb:wins"),
-            InlineKeyboardButton(text="📜 Match History", callback_data="hub:history")
+            InlineKeyboardButton(text="🃏 My Card", callback_data="hub:card")
         ],
         [
             InlineKeyboardButton(text="📋 Commands", callback_data="hub:help"),
@@ -79,11 +79,11 @@ def get_profile_keyboard(active_tab: str = "") -> InlineKeyboardMarkup:
             InlineKeyboardButton(text=_lbl("stats", "📈 Stats"), callback_data="hub:stats")
         ],
         [
-            InlineKeyboardButton(text=_lbl("history", "📜 History"), callback_data="hub:history"),
-            InlineKeyboardButton(text="🃏 My Card", callback_data="hub:card")
+            InlineKeyboardButton(text=_lbl("card", "🃏 My Card"), callback_data="hub:card"),
+            InlineKeyboardButton(text="🏅 Leaderboard", callback_data="lb:wins")
         ],
         [
-            InlineKeyboardButton(text="🏅 Leaderboard", callback_data="lb:wins"),
+            InlineKeyboardButton(text="🤖 Play vs Bot", callback_data="hub:challenge_bot"),
             InlineKeyboardButton(text="⬅️ Main Menu", callback_data="hub:main")
         ]
     ])

@@ -8,7 +8,7 @@ def setup_bot():
     bot = create_bot()
     dp = create_dispatcher()
     dp.include_router(player_router)
+    dp.include_router(admin_router)
     dp.include_router(game_router)
     dp.include_router(host_router)
-    dp.include_router(admin_router)
     return bot, dp

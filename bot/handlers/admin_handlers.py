@@ -1,24 +1,87 @@
 import asyncio
 import html
 import inspect
+import logging
 import os
 import sys
 import time
 import uuid
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 from aiogram import Router, F, Bot
-from aiogram.types import Message, CallbackQuery
-from aiogram.filters import Command
+from aiogram.types import Message, CallbackQuery, BufferedInputFile, InlineKeyboardMarkup, InlineKeyboardButton
+from bot.handlers import Command
 from config.settings import settings
 from database.json_manager import db
 from bot.services.tournament_service import TournamentService
 from bot.services.solo_tournament_service import SoloTournamentService
 from bot.services.host_tournament_service import HostTournamentService
 from bot.services.media_service import reply_command
-from bot.keyboards.admin_keyboards import get_admin_dashboard_keyboard, get_health_stop_keyboard
+from bot.services.settings_service import AdminSettingsService, SETTING_SPECS
+from bot.services.admin_panel_service import AdminPanelService
+from bot.keyboards.admin_keyboards import (
+    get_admin_dashboard_keyboard,
+    get_health_stop_keyboard,
+    get_prompt_cancel_keyboard,
+    get_systemstats_keyboard,
+)
 from bot.middlewares.auth_middleware import is_admin_user, is_super_admin
 
 router = Router(name="admin_handlers")
+logger = logging.getLogger("admin_handlers")
+
+# Bounded pending custom-input prompts: (user_id, chat_id) -> {"kind": str, "target": str, "expires_at": float}
+_pending_admin_inputs: Dict[Tuple[int, int], Dict[str, object]] = {}
+_MAX_PENDING_ADMIN_INPUTS = 32
+_PENDING_INPUT_TTL_SECONDS = 120.0
+
+
+def _set_pending_admin_input(user_id: int, chat_id: int, kind: str, target: str = "") -> None:
+    now = time.monotonic()
+    stale = [k for k, v in _pending_admin_inputs.items() if now >= float(v.get("expires_at", 0.0))]
+    for k in stale:
+        _pending_admin_inputs.pop(k, None)
+    while len(_pending_admin_inputs) >= _MAX_PENDING_ADMIN_INPUTS:
+        oldest = next(iter(_pending_admin_inputs))
+        _pending_admin_inputs.pop(oldest, None)
+    _pending_admin_inputs[(user_id, chat_id)] = {
+        "kind": kind,
+        "target": target,
+        "expires_at": now + _PENDING_INPUT_TTL_SECONDS,
+    }
+
+
+def _clear_pending_admin_input(user_id: int, chat_id: int) -> None:
+    _pending_admin_inputs.pop((user_id, chat_id), None)
+
+
+def _has_pending_admin_input(message: Message) -> bool:
+    if not message.from_user or not isinstance(getattr(message, "text", None), str):
+        return False
+    txt = message.text.strip()
+    if not txt or txt.startswith("/"):
+        return False
+    entry = _pending_admin_inputs.get((message.from_user.id, message.chat.id))
+    if not entry:
+        return False
+    if time.monotonic() >= float(entry.get("expires_at", 0.0)):
+        _pending_admin_inputs.pop((message.from_user.id, message.chat.id), None)
+        return False
+    return True
+
+
+async def _edit_or_reply_admin(callback: CallbackQuery, text: str, reply_markup=None) -> None:
+    msg = getattr(callback, "message", None)
+    if msg is None:
+        return
+    edit_fn = getattr(msg, "edit_text", None)
+    if inspect.iscoroutinefunction(edit_fn):
+        try:
+            await edit_fn(text, reply_markup=reply_markup, parse_mode="HTML")
+            return
+        except Exception as e:
+            if "message is not modified" in str(e).lower():
+                return
+    await msg.reply(text, reply_markup=reply_markup, parse_mode="HTML")
 
 async def is_admin(user_id: int, username: str = None) -> bool:
     return await is_admin_user(user_id, username)
@@ -149,71 +212,16 @@ async def cmd_messege_push(message: Message, bot: Bot):
         )
         return
 
-    users = await db.load("users")
-    tournaments = await db.load("tournaments")
-    matches = await db.load_all_matches()
-    sys_settings = await db.load("settings")
-
-    dm_ids = {
-        int(uid) for uid in users.keys()
-        if str(uid).lstrip("-").isdigit() and int(uid) > 0
-    }
-    group_ids = set()
-    for src in (tournaments, matches):
-        if isinstance(src, dict):
-            for rec in src.values():
-                if isinstance(rec, dict):
-                    gid = rec.get("group_chat_id")
-                    if isinstance(gid, int) and gid < 0:
-                        group_ids.add(gid)
-    for gid in sys_settings.get("known_groups", []):
-        if isinstance(gid, int) and gid < 0:
-            group_ids.add(gid)
-    cur_chat_id = getattr(message.chat, "id", None)
-    if isinstance(cur_chat_id, int) and cur_chat_id < 0:
-        group_ids.add(cur_chat_id)
-
-    dm_sent = 0
-    grp_sent = 0
-    failed = 0
-    dead_groups = set()
-
-    for chat_id in list(dm_ids) + list(group_ids):
-        try:
-            if reply_msg and not push_text:
-                await bot.copy_message(
-                    chat_id=chat_id,
-                    from_chat_id=message.chat.id,
-                    message_id=reply_msg.message_id
-                )
-            else:
-                await bot.send_message(
-                    chat_id=chat_id,
-                    text=f"📢 <b>JPL CRICKET BOT</b>\n━━━━━━━━━━━━━━━━━━━━\n{push_text}",
-                    parse_mode="HTML"
-                )
-            if chat_id > 0:
-                dm_sent += 1
-            else:
-                grp_sent += 1
-        except Exception as e:
-            failed += 1
-            err = str(e).lower()
-            if chat_id < 0 and ("forbidden" in err or "chat not found" in err or "kicked" in err):
-                dead_groups.add(chat_id)
-        await asyncio.sleep(0.05)
-
-    if dead_groups and isinstance(sys_settings.get("known_groups"), list):
-        sys_settings["known_groups"] = [g for g in sys_settings["known_groups"] if g not in dead_groups]
-        await db.save("settings", sys_settings)
-
-    await db.append("audit_logs", {
-        "actor_id": message.from_user.id,
-        "actor": message.from_user.username or str(message.from_user.id),
-        "action": "messege_push",
-        "target": f"dms={dm_sent},groups={grp_sent},failed={failed}",
-        "timestamp": time.time()
-    })
+    dm_sent, grp_sent, failed = await AdminPanelService.deliver_broadcast(
+        bot=bot,
+        target="all",
+        push_text=push_text,
+        from_chat_id=message.chat.id,
+        copy_message_id=reply_msg.message_id if (reply_msg and not push_text) else None,
+        actor_id=message.from_user.id,
+        actor_name=message.from_user.username or str(message.from_user.id),
+        action_name="messege_push",
+    )
     await reply_command(
         message,
         f"📢 <b>MESSAGE PUSH COMPLETE!</b>\n"
@@ -364,12 +372,15 @@ async def stop_health_monitor(user_id: int, reason: str = "Stopped on new comman
         snap = collect_runtime_metrics(entry.get("prev_cpu"), entry.get("prev_wall"))
         stopped_text = _format_live_health_text(snap, entry.get("tick", 0), active=False, stop_reason=reason)
         try:
-            await bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=message_id,
-                text=stopped_text,
-                parse_mode="HTML",
-                reply_markup=None,
+            await asyncio.wait_for(
+                bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=stopped_text,
+                    parse_mode="HTML",
+                    reply_markup=None,
+                ),
+                timeout=2.5,
             )
         except Exception:
             pass
@@ -493,7 +504,7 @@ async def _build_system_health_report(bot: Optional[Bot] = None) -> str:
     # 6. Background & Counts
     users = await db.load("users")
     tournaments = await db.load("tournaments")
-    matches = await db.load_all_matches()
+    matches = await db.load("active_matches")
     known_groups = len(sys_settings.get("known_groups", []))
     keep_alive_set = bool(
         os.environ.get("KEEP_ALIVE_URL")
@@ -609,32 +620,65 @@ async def cmd_admin(message: Message):
         await reply_command(message, "🚫 Access denied. Super Admin privileges required.")
         return
 
-    users = await db.load("users")
-    tournaments = await db.load("tournaments")
-    matches = await db.load_all_matches()
-    hosts = await db.load("hosts")
+    _clear_pending_admin_input(message.from_user.id, message.chat.id)
+    text, kb = await AdminPanelService.render_dashboard()
+    await reply_command(message, text, reply_markup=kb, parse_mode="HTML")
 
-    text = (
-        f"👑 <b>SUPER ADMIN DASHBOARD</b>\n\n"
-        f"📊 <b>System Overview:</b>\n"
-        f"• Total Players: <b>{len(users)}</b>\n"
-        f"• Total Tournaments: <b>{len(tournaments)}</b>\n"
-        f"• Total Matches: <b>{len(matches)}</b>\n"
-        f"• Authorized Hosts: <b>{len(hosts)}</b>\n\n"
-        f"<b>Admin Commands:</b>\n"
-        f"• <code>/createtournament [solo|host] [name]</code> - Create tournament in this group\n"
-        f"• <code>/setgroup &lt;tournament_id&gt;</code> - Bind a tournament to current group\n"
-        f"• <code>/startsolo [tournament_id]</code> - Trigger 120s countdown\n"
-        f"• <code>/cancelsolo &lt;tournament_id&gt;</code> - Cancel countdown\n"
-        f"• <code>/players</code> - Manage registered players\n"
-        f"• <code>/hosts</code> - Manage authorized hosts\n"
-        f"• <code>/matches</code> - Monitor matches\n"
-        f"• <code>/systemstats</code> - System telemetry\n"
-        f"• <code>/delete</code> - Reply to delete a bot message\n"
-        f"• <code>/start_bot</code> - Enable bot for all users\n"
-        f"• <code>/stop_bot</code> - Pause/stop bot for maintenance"
+
+@router.message(Command("settings"))
+async def cmd_admin_settings(message: Message):
+    if not message.from_user or not await is_admin(message.from_user.id, message.from_user.username):
+        await reply_command(message, "🚫 Access denied. Bot Admin privileges required.")
+        return
+    args = (message.text or "").split(maxsplit=1)
+    cat = args[1].strip().lower() if len(args) > 1 else "modes"
+    text, kb = await AdminPanelService.render_settings_tab(cat)
+    await reply_command(message, text, reply_markup=kb, parse_mode="HTML")
+
+
+@router.message(Command("set"))
+async def cmd_set_setting(message: Message):
+    if not message.from_user or not await is_admin(message.from_user.id, message.from_user.username):
+        await reply_command(message, "🚫 Access denied. Bot Admin privileges required.")
+        return
+    parts = (message.text or "").split(maxsplit=2)
+    if len(parts) < 3:
+        s = await AdminSettingsService.load_settings()
+        lines = ["⚙️ <b>ALL CONFIGURABLE SETTINGS</b> (<code>/set &lt;key&gt; &lt;value&gt;</code>)\n"]
+        for spec in SETTING_SPECS.values():
+            cur = AdminSettingsService.format_value(spec, s.get(spec.key, spec.default))
+            lines.append(f"• <code>{spec.key}</code> = <b>{html.escape(cur)}</b>")
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⚙️ Open Interactive Settings", callback_data="admin:settings")]])
+        await reply_command(message, "\n".join(lines), reply_markup=kb, parse_mode="HTML")
+        return
+
+    key = parts[1].strip().lower()
+    raw_val = parts[2].strip()
+    spec = SETTING_SPECS.get(key)
+    if not spec:
+        await reply_command(message, f"❌ Unknown setting <code>{html.escape(key)}</code>. Run <code>/set</code> to see all keys.", parse_mode="HTML")
+        return
+    if spec.owner_only and not is_super_admin(message.from_user.id, message.from_user.username):
+        await reply_command(message, "🚫 Only the Bot Owner can change this setting.")
+        return
+    try:
+        _, saved_val = await AdminSettingsService.set_setting(
+            key,
+            raw_val,
+            actor_id=message.from_user.id,
+            actor_name=message.from_user.username or str(message.from_user.id),
+        )
+    except ValueError as exc:
+        await reply_command(message, f"⚠️ {html.escape(str(exc))}")
+        return
+    fmt = AdminSettingsService.format_value(spec, saved_val)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⚙️ Open Category", callback_data=f"admin:st:{spec.category}")]])
+    await reply_command(
+        message,
+        f"✅ Updated <b>{html.escape(spec.label)}</b> (<code>{spec.key}</code>) → <b>{html.escape(fmt)}</b>",
+        reply_markup=kb,
+        parse_mode="HTML",
     )
-    await reply_command(message, text, reply_markup=get_admin_dashboard_keyboard(), parse_mode="HTML")
 
 @router.message(Command("createtournament"))
 async def cmd_create_tournament(message: Message):
@@ -788,67 +832,33 @@ async def cmd_cancel_solo(message: Message, bot: Bot):
 
 @router.message(Command("players"))
 async def cmd_admin_players(message: Message):
-    if not message.from_user:
+    if not message.from_user or not await is_admin(message.from_user.id, message.from_user.username):
         return
-    if not await is_admin(message.from_user.id, message.from_user.username):
-        return
-
-    users = await db.load("users")
-    stats = await db.load("statistics")
-    text = f"👥 <b>REGISTERED PLAYERS ({len(users)})</b>\n\n"
-    for idx, (uid, u) in enumerate(list(users.items())[:15], 1):
-        s = stats.get(uid, {}) if isinstance(stats, dict) else {}
-        status = "🚫 Banned" if u.get("is_banned") else "✅ Active"
-        uname = html.escape(str(u.get("username") or uid))
-        text += f"{idx}. @{uname} (ID: <code>{html.escape(str(uid))}</code>) - {s.get('matches_won', 0)}W/{s.get('matches_played', 0)}M [{status}]\n"
-    await reply_command(message, text, parse_mode="HTML")
+    text, kb = await AdminPanelService.render_players_page(0)
+    await reply_command(message, text, reply_markup=kb, parse_mode="HTML")
 
 @router.message(Command("hosts"))
 async def cmd_admin_hosts(message: Message):
-    if not message.from_user:
+    if not message.from_user or not await is_admin(message.from_user.id, message.from_user.username):
         return
-    if not await is_admin(message.from_user.id, message.from_user.username):
-        return
-
-    hosts = await db.load("hosts")
-    text = f"🛡️ <b>AUTHORIZED HOSTS ({len(hosts)})</b>\n\n"
-    if not hosts:
-        text += "No hosts currently registered."
-    else:
-        for idx, (uid, h) in enumerate(hosts.items(), 1):
-            status = "Authorized" if h.get("is_active", True) else "Revoked"
-            uname = html.escape(str(h.get("username") or uid))
-            text += f"{idx}. @{uname} (ID: <code>{html.escape(str(uid))}</code>) - [{status}]\n"
-    await reply_command(message, text, parse_mode="HTML")
+    text, kb = await AdminPanelService.render_hosts_admins()
+    await reply_command(message, text, reply_markup=kb, parse_mode="HTML")
 
 @router.message(Command("matches"))
 async def cmd_admin_matches(message: Message):
-    if not message.from_user:
+    if not message.from_user or not await is_admin(message.from_user.id, message.from_user.username):
         return
-    if not await is_admin(message.from_user.id, message.from_user.username):
-        return
-
-    matches = await db.load_all_matches()
-    text = f"⚔️ <b>RECENT MATCHES ({len(matches)})</b>\n\n"
-    if not matches:
-        text += "No matches recorded yet."
-    else:
-        for idx, (mid, m) in enumerate(list(matches.items())[-10:], 1):
-            p1 = html.escape(str(m.get("player1_username") or "Player 1"))
-            p2 = html.escape(str(m.get("player2_username") or "Player 2"))
-            st = html.escape(str(m.get("status") or "unknown").upper())
-            text += f"{idx}. <code>{html.escape(str(mid))}</code>: @{p1} vs @{p2} [{st}]\n"
-    await reply_command(message, text, parse_mode="HTML")
+    text, kb = await AdminPanelService.render_matches_page(0)
+    await reply_command(message, text, reply_markup=kb, parse_mode="HTML")
 
 @router.message(Command("systemstats"))
 async def cmd_systemstats(message: Message):
-    if not message.from_user:
-        return
-    if not await is_admin(message.from_user.id, message.from_user.username):
+    if not message.from_user or not await is_admin(message.from_user.id, message.from_user.username):
         return
 
     report = await _build_system_health_report(getattr(message, "bot", None))
-    await reply_command(message, report, parse_mode="HTML")
+    is_owner = is_super_admin(message.from_user.id, getattr(message.from_user, "username", None))
+    await reply_command(message, report, reply_markup=get_systemstats_keyboard(is_owner), parse_mode="HTML")
 
 
 async def _run_health_monitor_loop(user_id: int, chat_id: int, message_id: int, bot: Bot) -> None:
@@ -872,8 +882,6 @@ async def _run_health_monitor_loop(user_id: int, chat_id: int, message_id: int, 
         next_tick_at = time.monotonic() + _HEALTH_TICK_INTERVAL_SECONDS
         while True:
             tick += 1
-            if _HEALTH_MAX_TICKS is not None and tick > _HEALTH_MAX_TICKS + 1:
-                break
             sleep_for = next_tick_at - time.monotonic()
             if sleep_for > 0:
                 await asyncio.sleep(sleep_for)
@@ -907,27 +915,23 @@ async def _run_health_monitor_loop(user_id: int, chat_id: int, message_id: int, 
                 err_low = str(e).lower()
                 if "not modified" in err_low:
                     continue
-                logger.warning(f"Live /health monitor stopped on BadRequest: {e}")
-                _active_health_monitors.pop(user_id, None)
-                return
-            except (TelegramNetworkError, asyncio.TimeoutError, OSError):
-                transient_errors += 1
-                if transient_errors >= 5:
-                    logger.warning("Live /health monitor stopped after repeated network timeouts.")
+                if any(tok in err_low for tok in ("message to edit not found", "message_id_invalid", "chat not found")):
+                    logger.warning(f"Live /health monitor stopped because message is unavailable: {e}")
                     _active_health_monitors.pop(user_id, None)
                     return
+                logger.warning(f"Transient /health monitor BadRequest (continuing): {e}")
                 await asyncio.sleep(2.0)
                 next_tick_at = time.monotonic() + _HEALTH_TICK_INTERVAL_SECONDS
+            except (TelegramNetworkError, asyncio.TimeoutError, OSError):
+                transient_errors += 1
+                await asyncio.sleep(min(10.0, 2.0 * transient_errors))
+                next_tick_at = time.monotonic() + _HEALTH_TICK_INTERVAL_SECONDS
             except Exception as e:
-                logger.warning(f"Live /health monitor stopped on error: {e}", exc_info=True)
-                _active_health_monitors.pop(user_id, None)
-                return
+                logger.warning(f"Transient /health monitor error (continuing): {e}", exc_info=True)
+                await asyncio.sleep(2.0)
+                next_tick_at = time.monotonic() + _HEALTH_TICK_INTERVAL_SECONDS
     except asyncio.CancelledError:
         return
-    else:
-        entry = _active_health_monitors.get(user_id)
-        if entry and entry.get("message_id") == message_id:
-            await stop_health_monitor(user_id, reason="Limit reached")
 
 
 @router.message(Command("health"))
@@ -996,73 +1000,469 @@ async def on_health_stop_callback(callback: CallbackQuery):
                 pass
         await callback.answer("ℹ️ Monitor already stopped.")
 
+@router.message(_has_pending_admin_input)
+async def on_pending_admin_input(message: Message, bot: Optional[Bot] = None):
+    user = message.from_user
+    if not user or not await is_admin(user.id, user.username):
+        return
+    entry = _pending_admin_inputs.pop((user.id, message.chat.id), None)
+    if not entry:
+        return
+    raw = (message.text or "").strip()
+    if raw.lower() == "cancel":
+        await reply_command(message, "✖️ Cancelled.")
+        return
+
+    kind = str(entry.get("kind") or "")
+    target = str(entry.get("target") or "")
+    actor_name = user.username or str(user.id)
+    bot_inst = bot or getattr(message, "bot", None)
+
+    if kind == "setting":
+        spec = SETTING_SPECS.get(target)
+        if not spec:
+            return
+        if spec.owner_only and not is_super_admin(user.id, user.username):
+            await reply_command(message, "🚫 Bot Owner only.")
+            return
+        try:
+            await AdminSettingsService.set_setting(target, raw, actor_id=user.id, actor_name=actor_name)
+        except ValueError as exc:
+            _set_pending_admin_input(user.id, message.chat.id, "setting", target)
+            await reply_command(message, f"⚠️ {html.escape(str(exc))}\nTry again or type <code>cancel</code>.", parse_mode="HTML")
+            return
+        text, kb = await AdminPanelService.render_setting_editor(target)
+        await reply_command(message, f"✅ Saved!\n\n{text}", reply_markup=kb, parse_mode="HTML")
+        return
+
+    if kind == "search_player":
+        found = await AdminPanelService.resolve_user_query(raw)
+        if not found:
+            await reply_command(message, "❌ No matching player found.", parse_mode="HTML")
+            return
+        uid_int, _ = found
+        text, kb = await AdminPanelService.render_player_detail(str(uid_int), page=0)
+        await reply_command(message, text, reply_markup=kb, parse_mode="HTML")
+        return
+
+    if kind in {"add_host", "add_admin"}:
+        found = await AdminPanelService.resolve_user_query(raw)
+        if not found:
+            await reply_command(message, "❌ Could not resolve user. Provide a registered @username or numeric user ID.")
+            return
+        uid_int, uname = found
+        if kind == "add_host":
+            await HostTournamentService.assign_host(uid_int, uname, assigned_tournaments=["*"], assigned_by=user.id)
+            notice = f"🛡️ @{html.escape(uname)} granted Host privileges."
+        else:
+            admins = await db.load("admins")
+            if not isinstance(admins, dict):
+                admins = {}
+            admins[str(uid_int)] = {"user_id": uid_int, "username": uname.lstrip("@"), "role": "admin", "is_active": True, "added_at": time.time()}
+            await db.save("admins", admins)
+            await db.append("audit_logs", {"actor_id": user.id, "actor": actor_name, "action": "grant_admin", "target": uname, "timestamp": time.time()})
+            notice = f"👑 @{html.escape(uname)} promoted to Bot Admin."
+        text, kb = await AdminPanelService.render_hosts_admins()
+        await reply_command(message, f"{notice}\n\n{text}", reply_markup=kb, parse_mode="HTML")
+        return
+
+    if kind in {"create_solo", "create_host"}:
+        mode = "solo" if kind == "create_solo" else "host"
+        t_id = f"trn_{uuid.uuid4().hex[:6]}"
+        t_name = f"Hand Cricket Cup ({mode.upper()})" if raw in {"-", "default"} else raw[:48]
+        is_group = message.chat.type in ["group", "supergroup"]
+        sys_s = await AdminSettingsService.load_settings()
+        await TournamentService.create_tournament(
+            tournament_id=t_id,
+            name=t_name,
+            description=f"Official {mode} hand cricket championship",
+            mode=mode,
+            group_chat_id=message.chat.id if is_group else None,
+            creator_id=user.id,
+            max_balls=int(sys_s.get("max_balls", settings.DEFAULT_MAX_BALLS)),
+        )
+        text, kb = await AdminPanelService.render_tournament_detail(t_id)
+        await reply_command(message, f"✅ Created!\n\n{text}", reply_markup=kb, parse_mode="HTML")
+        return
+
+    if kind == "bc" and bot_inst is not None:
+        dm_sent, grp_sent, failed = await AdminPanelService.deliver_broadcast(
+            bot=bot_inst,
+            target=target or "all",
+            push_text=raw,
+            from_chat_id=message.chat.id,
+            actor_id=user.id,
+            actor_name=actor_name,
+            action_name="admin_broadcast",
+        )
+        await reply_command(
+            message,
+            f"📢 <b>BROADCAST SENT ({html.escape(target.upper())})!</b>\n"
+            f"✅ Delivered: <b>{dm_sent + grp_sent}</b> (👤 {dm_sent} DMs • 👥 {grp_sent} Groups)\n"
+            f"❌ Failed: <b>{failed}</b>",
+            parse_mode="HTML",
+        )
+
+
 @router.callback_query(F.data.startswith("admin:"))
-async def on_admin_callback(callback: CallbackQuery):
+async def on_admin_callback(callback: CallbackQuery, bot: Optional[Bot] = None):
     if not callback.from_user:
         return
     if not await is_admin(callback.from_user.id, callback.from_user.username):
         await callback.answer("Unauthorized.", show_alert=True)
         return
 
-    action = callback.data.split(":")[1]
+    user = callback.from_user
+    actor_name = user.username or str(user.id)
+    chat_id = callback.message.chat.id if getattr(callback, "message", None) and getattr(callback.message, "chat", None) else user.id
+    bot_inst = bot or getattr(callback, "bot", None)
+    parts = (callback.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else "dash"
+
+    # Immediate snapshot backup (exact answer string preserved)
     if action == "backup":
         path = await db.create_backup("admin_manual")
         await callback.answer(f"Backup created: {os.path.basename(path)}", show_alert=True)
-    elif action == "systemstats":
-        users = await db.load("users")
-        matches = await db.load_all_matches()
-        await callback.answer(f"Players: {len(users)} | Matches: {len(matches)}", show_alert=True)
-    elif action == "players":
-        users = await db.load("users")
-        await callback.message.reply(f"Total registered players: {len(users)}. Use /players to list.", parse_mode="HTML")
+        return
+
+    # Top-level menu entries (reply cleanly from dashboard)
+    top_renderers = {
+        "players": lambda: AdminPanelService.render_players_page(0),
+        "hosts": AdminPanelService.render_hosts_admins,
+        "tournaments": lambda: AdminPanelService.render_tournaments_page(0),
+        "matches": lambda: AdminPanelService.render_matches_page(0),
+        "settings": lambda: AdminPanelService.render_settings_tab("modes"),
+        "audit": lambda: AdminPanelService.render_audit_page(0),
+        "broadcast": AdminPanelService.render_broadcast_menu,
+        "backup_menu": AdminPanelService.render_backup_menu,
+    }
+    if action in top_renderers:
+        text, kb = await top_renderers[action]()
+        await callback.message.reply(text, reply_markup=kb, parse_mode="HTML")
         await callback.answer()
-    elif action == "hosts":
-        hosts = await db.load("hosts")
-        await callback.message.reply(f"Total authorized hosts: {len(hosts)}. Use /hosts to list.", parse_mode="HTML")
+        return
+
+    if action == "systemstats":
+        report = await _build_system_health_report(bot_inst)
+        is_owner = is_super_admin(user.id, getattr(user, "username", None))
+        await callback.message.reply(report, reply_markup=get_systemstats_keyboard(is_owner), parse_mode="HTML")
         await callback.answer()
-    elif action == "tournaments":
-        tournaments = await db.load("tournaments")
-        recent = list(reversed(list(tournaments.items())))[:8] if isinstance(tournaments, dict) else []
-        lines = [f"🏆 <b>TOURNAMENTS ({len(tournaments)}):</b>\n"]
-        if not recent:
-            lines.append("No tournaments recorded yet.")
-        else:
-            for tid, t in recent:
-                t_name = html.escape(str(t.get("name") or tid))
-                t_mode = html.escape(str(t.get("mode") or "host").upper())
-                t_st = html.escape(str(t.get("status") or "unknown").upper())
-                lines.append(f"• <b>{t_name}</b> (<code>{html.escape(str(tid))}</code>) [{t_mode} • {t_st}]")
-        await callback.message.reply("\n".join(lines), parse_mode="HTML")
+        return
+
+    if action == "dash":
+        _clear_pending_admin_input(user.id, chat_id)
+        text, kb = await AdminPanelService.render_dashboard()
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
         await callback.answer()
-    elif action == "matches":
-        matches = await db.load_all_matches()
-        await callback.message.reply(f"Total matches: {len(matches)}. Use /matches to list.", parse_mode="HTML")
+        return
+
+    # Interactive Settings tabs, toggles, presets & custom prompts
+    if action == "st":
+        cat = parts[2] if len(parts) > 2 else "modes"
+        text, kb = await AdminPanelService.render_settings_tab(cat)
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
         await callback.answer()
-    elif action == "settings":
-        s = await db.load("settings")
-        text = (
-            f"⚙️ <b>SYSTEM SETTINGS</b>\n\n"
-            f"• Bot Enabled: <b>{s.get('bot_enabled', True)}</b>\n"
-            f"• Maintenance Mode: <b>{s.get('maintenance_mode', False)}</b>\n"
-            f"• Solo Mode: <b>{s.get('solo_mode_enabled', True)}</b>\n"
-            f"• Host Mode: <b>{s.get('host_mode_enabled', True)}</b>\n"
-            f"• Turn Timeout: <b>{s.get('turn_timeout_seconds', 60)}s</b>"
+        return
+
+    if action == "tg" and len(parts) >= 4:
+        cat, key = parts[2], parts[3]
+        spec = SETTING_SPECS.get(key)
+        if not spec:
+            await callback.answer("Unknown setting.", show_alert=True)
+            return
+        if spec.owner_only and not is_super_admin(user.id, getattr(user, "username", None)):
+            await callback.answer("🚫 Only Bot Owner can toggle Bot Power.", show_alert=True)
+            return
+        _, new_val = await AdminSettingsService.toggle_setting(key, actor_id=user.id, actor_name=actor_name)
+        text, kb = await AdminPanelService.render_settings_tab(cat)
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer(f"{spec.label}: {'ON ✅' if new_val else 'OFF ❌'}")
+        return
+
+    if action == "ed" and len(parts) >= 3:
+        key = parts[2]
+        if key not in SETTING_SPECS:
+            await callback.answer("Unknown setting.", show_alert=True)
+            return
+        text, kb = await AdminPanelService.render_setting_editor(key)
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer()
+        return
+
+    if action == "sv" and len(parts) >= 4:
+        key, raw_val = parts[2], parts[3]
+        try:
+            _, val = await AdminSettingsService.set_setting(key, raw_val, actor_id=user.id, actor_name=actor_name)
+        except ValueError as exc:
+            await callback.answer(str(exc), show_alert=True)
+            return
+        spec = SETTING_SPECS[key]
+        text, kb = await AdminPanelService.render_setting_editor(key)
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer(f"{spec.label} = {AdminSettingsService.format_value(spec, val)}")
+        return
+
+    if action == "pr" and len(parts) >= 3:
+        key = parts[2]
+        spec = SETTING_SPECS.get(key)
+        if not spec:
+            await callback.answer("Unknown setting.", show_alert=True)
+            return
+        if spec.owner_only and not is_super_admin(user.id, getattr(user, "username", None)):
+            await callback.answer("🚫 Bot Owner only.", show_alert=True)
+            return
+        _set_pending_admin_input(user.id, chat_id, "setting", key)
+        await callback.message.reply(
+            f"✏️ Send the new value for <b>{html.escape(spec.label)}</b> (<code>{key}</code>), or type <code>cancel</code>:",
+            reply_markup=get_prompt_cancel_keyboard(f"admin:ed:{key}"),
+            parse_mode="HTML",
         )
-        await callback.message.reply(text, parse_mode="HTML")
         await callback.answer()
-    elif action == "audit":
-        logs = await db.load("audit_logs")
-        recent = logs[-10:] if isinstance(logs, list) else []
-        lines = [f"📜 <b>RECENT AUDIT LOGS ({len(recent)}):</b>\n"]
-        if not recent:
-            lines.append("No audit events logged yet.")
+        return
+
+    if action == "rst_ask":
+        text, kb = await AdminPanelService.render_settings_tab("modes", confirm_reset=True)
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer("Confirm resetting settings to defaults.")
+        return
+
+    if action == "rst_ok":
+        await AdminSettingsService.reset_defaults(actor_id=user.id, actor_name=actor_name)
+        text, kb = await AdminPanelService.render_settings_tab("modes")
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer("↺ Settings reset to defaults!", show_alert=True)
+        return
+
+    if action == "clr_media":
+        from bot.services.media_service import MediaService
+        MediaService._file_id_cache.clear()
+        MediaService._video_file_id_cache.clear()
+        MediaService._avatar_cache.clear()
+        MediaService.prune_caches(force_gc=True)
+        await callback.answer("🧹 Cleared image, video & avatar caches!", show_alert=True)
+        return
+
+    # Players management
+    if action == "plp":
+        page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        text, kb = await AdminPanelService.render_players_page(page)
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer()
+        return
+
+    if action == "pls":
+        _set_pending_admin_input(user.id, chat_id, "search_player")
+        await callback.message.reply(
+            "🔍 Send the player's <code>@username</code> or numeric <code>user_id</code> (or <code>cancel</code>):",
+            reply_markup=get_prompt_cancel_keyboard("admin:players"),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    if action in {"plv", "plra"} and len(parts) >= 3:
+        uid_str = parts[2]
+        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        text, kb = await AdminPanelService.render_player_detail(uid_str, page=page, confirm_reset=(action == "plra"))
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer()
+        return
+
+    if action in {"plb", "plu", "plh", "pla", "plrc"} and len(parts) >= 3:
+        uid_str = parts[2]
+        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        if action in {"plb", "plu"}:
+            ok, msg = await AdminPanelService.toggle_player_ban(uid_str, user.id, actor_name)
+        elif action == "plh":
+            ok, msg = await AdminPanelService.toggle_host_role(uid_str, user.id, actor_name)
+        elif action == "pla":
+            ok, msg = await AdminPanelService.toggle_admin_role(uid_str, user.id, actor_name)
         else:
-            for entry in reversed(recent):
-                act = html.escape(str(entry.get("action") or "event"))
-                actor = html.escape(str(entry.get("actor") or entry.get("actor_id") or "system"))
-                tgt = html.escape(str(entry.get("target") or "-"))
-                lines.append(f"• <b>{act}</b> by @{actor} → <code>{tgt}</code>")
-        await callback.message.reply("\n".join(lines), parse_mode="HTML")
+            ok, msg = await AdminPanelService.reset_player_stats(uid_str, user.id, actor_name)
+        text, kb = await AdminPanelService.render_player_detail(uid_str, page=page)
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer(msg, show_alert=not ok)
+        return
+
+    # Hosts & Admins management
+    if action in {"hadd", "aadd"}:
+        _set_pending_admin_input(user.id, chat_id, "add_host" if action == "hadd" else "add_admin")
+        role_lbl = "Host" if action == "hadd" else "Bot Admin"
+        await callback.message.reply(
+            f"Send the <code>@username</code> or numeric <code>user_id</code> to make {role_lbl} (or <code>cancel</code>):",
+            reply_markup=get_prompt_cancel_keyboard("admin:hosts"),
+            parse_mode="HTML",
+        )
         await callback.answer()
-    else:
-        await callback.answer(f"Admin action: {action}")
+        return
+
+    if action == "htog" and len(parts) >= 3:
+        ok, msg = await AdminPanelService.toggle_host_role(parts[2], user.id, actor_name)
+        text, kb = await AdminPanelService.render_hosts_admins()
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer(msg, show_alert=not ok)
+        return
+
+    if action == "arev" and len(parts) >= 3:
+        key = parts[2]
+        ok, msg = await AdminPanelService.toggle_admin_role(key.removeprefix("uname:"), user.id, actor_name)
+        text, kb = await AdminPanelService.render_hosts_admins()
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer(msg, show_alert=not ok)
+        return
+
+    # Tournaments management
+    if action == "trp":
+        page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        text, kb = await AdminPanelService.render_tournaments_page(page)
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer()
+        return
+
+    if action == "trnew" and len(parts) >= 3:
+        mode = "solo" if parts[2] == "solo" else "host"
+        _set_pending_admin_input(user.id, chat_id, f"create_{mode}")
+        await callback.message.reply(
+            f"🏆 Send the <b>{mode.upper()}</b> tournament name (or send <code>-</code> for default, <code>cancel</code> to abort):",
+            reply_markup=get_prompt_cancel_keyboard("admin:tournaments"),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    if action == "trv" and len(parts) >= 3:
+        text, kb = await AdminPanelService.render_tournament_detail(parts[2])
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer()
+        return
+
+    if action in {"trgo", "trstop", "tract", "trarc"} and len(parts) >= 3:
+        tid = parts[2]
+        msg = "Done."
+        if action == "trarc":
+            _, msg = await AdminPanelService.archive_tournament(tid, user.id, actor_name)
+        elif action == "trgo":
+            t = await db.get("tournaments", tid)
+            gid = (t or {}).get("group_chat_id") or chat_id
+            _, msg = await SoloTournamentService.start_countdown(tid, bot_inst, gid)
+        elif action == "trstop":
+            _, msg = await SoloTournamentService.cancel_countdown(tid, bot_inst, user.id)
+        elif action == "tract":
+            tournaments = await db.load("tournaments")
+            if isinstance(tournaments, dict) and tid in tournaments:
+                tournaments[tid]["status"] = "active"
+                await db.save("tournaments", tournaments)
+                msg = "🚀 Tournament marked ACTIVE."
+            else:
+                msg = "Tournament not found."
+        text, kb = await AdminPanelService.render_tournament_detail(tid)
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer(msg[:180], show_alert=True)
+        return
+
+    # Matches management
+    if action == "mtp":
+        page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        text, kb = await AdminPanelService.render_matches_page(page)
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer()
+        return
+
+    if action == "mtv" and len(parts) >= 3:
+        text, kb = await AdminPanelService.render_match_detail(parts[2])
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer()
+        return
+
+    if action in {"mtpr", "mtcan", "mtw1", "mtw2"} and len(parts) >= 3:
+        mid = parts[2]
+        if action == "mtpr":
+            ok, msg = await AdminPanelService.toggle_match_pause_resume(mid, bot_inst, user.id, actor_name)
+        elif action == "mtcan":
+            ok, msg = await AdminPanelService.cancel_match_admin(mid, bot_inst, user.id, actor_name)
+        else:
+            ok, msg = await AdminPanelService.override_match_winner(mid, 1 if action == "mtw1" else 2, bot_inst, user.id, actor_name)
+        text, kb = await AdminPanelService.render_match_detail(mid)
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer(msg, show_alert=not ok)
+        return
+
+    # Broadcast, Export, Groups, Audit pagination, RAM cleanup, Live /health
+    if action == "bc" and len(parts) >= 3:
+        target = parts[2] if parts[2] in {"all", "dms", "groups"} else "all"
+        _set_pending_admin_input(user.id, chat_id, "bc", target)
+        await callback.message.reply(
+            f"📢 Send the broadcast text for <b>{target.upper()}</b> now (HTML supported, or type <code>cancel</code>):",
+            reply_markup=get_prompt_cancel_keyboard("admin:broadcast"),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    if action == "export_json":
+        payload, fname = await AdminPanelService.build_export_json_bytes()
+        doc = BufferedInputFile(payload, filename=fname)
+        await callback.message.reply_document(document=doc, caption=f"📦 Full DB JSON Export (<code>{fname}</code>)", parse_mode="HTML")
+        await callback.answer("Exported!")
+        return
+
+    if action == "groups":
+        text, kb = await AdminPanelService.render_groups_panel()
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer()
+        return
+
+    if action == "prune_groups":
+        s = await db.load("settings")
+        groups = [g for g in (s.get("known_groups", []) if isinstance(s, dict) else []) if isinstance(g, int)]
+        removed = 0
+        if bot_inst is not None and groups:
+            alive = []
+            for gid in groups:
+                try:
+                    await bot_inst.get_chat(gid)
+                    alive.append(gid)
+                except Exception:
+                    removed += 1
+                await asyncio.sleep(0.05)
+            s["known_groups"] = alive
+            await db.save("settings", s)
+        text, kb = await AdminPanelService.render_groups_panel()
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer(f"🧹 Pruned {removed} unreachable group(s).", show_alert=True)
+        return
+
+    if action == "aup":
+        page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        text, kb = await AdminPanelService.render_audit_page(page)
+        await _edit_or_reply_admin(callback, text, reply_markup=kb)
+        await callback.answer()
+        return
+
+    if action == "ram_clean":
+        from bot.services.system_metrics import perform_ram_cleanup, get_process_memory_mb
+        before_mb, _ = get_process_memory_mb()
+        res = perform_ram_cleanup(aggressive=True)
+        after_mb = res.get("ram_mb")
+        if before_mb is not None and after_mb is not None:
+            summary = f"🧹 RAM Sweep: {before_mb:.1f} MB → {after_mb:.1f} MB (evicted {res['evicted']} tbls)"
+        else:
+            summary = f"🧹 RAM Sweep complete (evicted {res['evicted']} tbls)"
+        await callback.answer(summary, show_alert=True)
+        return
+
+    if action == "live_health":
+        if not is_super_admin(user.id, getattr(user, "username", None)):
+            await callback.answer("🚫 Bot Owner only.", show_alert=True)
+            return
+        proxy_msg = type("HealthProxy", (), {
+            "from_user": user,
+            "chat": callback.message.chat,
+            "message_id": getattr(callback.message, "message_id", None),
+            "answer": callback.message.answer,
+        })()
+        await callback.answer("Starting live /health monitor...")
+        await cmd_health(proxy_msg, bot=bot_inst)
+        return
+
+    await callback.answer(f"Admin action: {action}")

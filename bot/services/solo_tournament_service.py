@@ -160,7 +160,9 @@ class SoloTournamentService:
         participants = await TournamentService.get_tournament_participants(tournament_id)
 
         now = time.time()
-        countdown_secs = settings.SOLO_TOURNAMENT_COUNTDOWN_SECONDS # 120 seconds
+        sys_settings = await db.load("settings")
+        raw_cd = sys_settings.get("solo_countdown_seconds") if isinstance(sys_settings, dict) else None
+        countdown_secs = max(15, min(600, int(raw_cd or settings.SOLO_TOURNAMENT_COUNTDOWN_SECONDS)))
         end_time = now + countdown_secs
 
         t["status"] = "countdown"
@@ -172,7 +174,8 @@ class SoloTournamentService:
             cls._running_countdowns[tournament_id].cancel()
 
         # Announce start of countdown with dynamic Solo Lobby image + clickable profile names
-        announcement = cls.build_countdown_caption(t, participants, "02:00")
+        init_timer = f"{countdown_secs // 60:02d}:{countdown_secs % 60:02d}"
+        announcement = cls.build_countdown_caption(t, participants, init_timer)
         try:
             from bot.services.media_service import MediaService
             from game_engine.scoreboard_image import ScoreboardImageGenerator
@@ -180,8 +183,8 @@ class SoloTournamentService:
                 ScoreboardImageGenerator.render_solo_lobby_card,
                 t["name"],
                 "1 TO 6",
-                60,
-                "02:00",
+                countdown_secs,
+                init_timer,
             )
             msg = await MediaService.send_generated_image(
                 bot=bot_instance,

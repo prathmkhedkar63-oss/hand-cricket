@@ -13,7 +13,9 @@ class RateLimitMiddleware(BaseMiddleware):
     - Warns once on flood mute and drops subsequent muted packets silently
     """
     __slots__ = (
+        "enabled",
         "limit_seconds",
+        "_default_limit_seconds",
         "flood_count",
         "flood_window",
         "mute_seconds",
@@ -23,6 +25,7 @@ class RateLimitMiddleware(BaseMiddleware):
         "heavy_cb_cooldown",
         "group_heavy_cooldown",
         "user_last_action",
+        "user_last_digit_action",
         "user_last_heavy_cmd",
         "group_last_heavy",
         "user_timestamps",
@@ -47,7 +50,9 @@ class RateLimitMiddleware(BaseMiddleware):
         heavy_cb_cooldown: float = 2.5,
         group_heavy_cooldown: float = 5.0,
     ):
+        self.enabled = True
         self.limit_seconds = limit_seconds
+        self._default_limit_seconds = float(limit_seconds)
         self.flood_count = flood_count
         self.flood_window = flood_window
         self.mute_seconds = mute_seconds
@@ -57,12 +62,30 @@ class RateLimitMiddleware(BaseMiddleware):
         self.heavy_cb_cooldown = heavy_cb_cooldown
         self.group_heavy_cooldown = group_heavy_cooldown
         self.user_last_action: Dict[int, float] = {}
+        self.user_last_digit_action: Dict[int, float] = {}
         self.user_last_heavy_cmd: Dict[int, float] = {}
         self.group_last_heavy: Dict[Tuple[int, str], float] = {}
         self.user_timestamps: Dict[int, Deque[float]] = {}
         self.muted_until: Dict[int, float] = {}
         self.mute_notified: Dict[int, float] = {}
         RateLimitMiddleware._instances.add(self)
+
+    @classmethod
+    def apply_runtime_settings(cls, sys_settings: Dict[str, Any]) -> None:
+        """Applies live Admin anti-spam settings to all active middleware instances."""
+        if not isinstance(sys_settings, dict):
+            return
+        enabled = bool(sys_settings.get("antispam_enabled", True))
+        for inst in list(cls._instances):
+            inst.enabled = enabled
+            if "dm_digit_limit_seconds" in sys_settings:
+                inst.dm_digit_limit_seconds = max(0.0, float(sys_settings["dm_digit_limit_seconds"]))
+            if "dm_digit_flood_count" in sys_settings:
+                inst.dm_digit_flood_count = max(4, int(sys_settings["dm_digit_flood_count"]))
+            if "heavy_cmd_cooldown" in sys_settings:
+                inst.heavy_cmd_cooldown = max(0.0, float(sys_settings["heavy_cmd_cooldown"]))
+            if "rate_limit_seconds" in sys_settings and inst._default_limit_seconds > 0:
+                inst.limit_seconds = max(0.0, float(sys_settings["rate_limit_seconds"]))
 
     @classmethod
     def prune_all(cls, now: float = None) -> None:
@@ -76,6 +99,7 @@ class RateLimitMiddleware(BaseMiddleware):
             stale = [uid for uid, ts in self.user_last_action.items() if ts < cutoff]
             for uid in stale:
                 self.user_last_action.pop(uid, None)
+                self.user_last_digit_action.pop(uid, None)
                 self.user_last_heavy_cmd.pop(uid, None)
                 self.user_timestamps.pop(uid, None)
                 if self.muted_until.get(uid, 0.0) <= now:
@@ -116,29 +140,43 @@ class RateLimitMiddleware(BaseMiddleware):
         data: Dict[str, Any]
     ) -> Any:
         user: User = data.get("event_from_user")
-        if user:
-            now = time.time()
-            uid = user.id
-            self._prune_stale(now)
-
+        if user and self.enabled:
             is_callback = isinstance(event, CallbackQuery)
             cb_data = event.data if (is_callback and isinstance(getattr(event, "data", None), str)) else ""
             raw_text = event.text.strip() if (not is_callback and isinstance(event, Message) and isinstance(event.text, str)) else ""
-            is_gameplay_num = raw_text in {"0", "1", "2", "3", "4", "5", "6"}
+            cmd_base = raw_text.split()[0].split("@", 1)[0].lower() if (not is_callback and raw_text.startswith("/")) else ""
+
+            # Exempt live /health monitor commands & Stop buttons from all anti-spam/cooldown checks
+            if cmd_base == "/health" or cb_data.startswith("health_stop:"):
+                return await handler(event, data)
 
             chat = getattr(event, "chat", None) or getattr(getattr(event, "message", None), "chat", None)
             chat_id = getattr(chat, "id", None)
             chat_type = getattr(chat, "type", None)
             is_dm = (chat_type == "private")
-            is_group = isinstance(chat_id, int) and chat_id < 0
+            is_group = (chat_type in ("group", "supergroup")) or (isinstance(chat_id, int) and chat_id < 0)
+            is_gameplay_num = raw_text in {"0", "1", "2", "3", "4", "5", "6"}
+
+            # Casual group chat messages (non-command, non-digit chatter) never poison player cooldowns or mutes
+            if is_group and raw_text and not cmd_base and not is_gameplay_num:
+                return await handler(event, data)
+
+            now = time.time()
+            uid = user.id
+            self._prune_stale(now)
 
             if is_callback:
                 min_gap = 0.0
             elif is_gameplay_num:
                 if is_dm and self.limit_seconds > 0 and self.dm_digit_limit_seconds > 0:
                     min_gap = self.dm_digit_limit_seconds
+                elif is_group and self.limit_seconds > 0:
+                    min_gap = min(self.limit_seconds, 0.08)
                 else:
                     min_gap = min(self.limit_seconds, 0.12)
+            elif cmd_base:
+                # Never silently swallow /commands after earlier messages or digits (heavy commands use step 3 cooldown + reply)
+                min_gap = 0.0
             else:
                 min_gap = self.limit_seconds
 
@@ -152,8 +190,9 @@ class RateLimitMiddleware(BaseMiddleware):
                 )
                 return
 
-            # 2. Check short cooldown (skip cleanly when min_gap <= 0 so normal UI buttons never false-trigger)
-            last_time = self.user_last_action.get(uid, 0.0)
+            # 2. Check short cooldown using dedicated digit bucket so digits & commands never block each other
+            last_map = self.user_last_digit_action if is_gameplay_num else self.user_last_action
+            last_time = last_map.get(uid, 0.0)
             if min_gap > 0 and (now - last_time) < min_gap:
                 if is_callback:
                     try:
@@ -161,10 +200,13 @@ class RateLimitMiddleware(BaseMiddleware):
                     except Exception:
                         pass
                 return
-            self.user_last_action[uid] = now
+            last_map[uid] = now
+            if not is_gameplay_num:
+                self.user_last_action[uid] = now
+            elif uid not in self.user_last_action:
+                self.user_last_action[uid] = now
 
             # 3. Cooldown on heavy image/DB commands AND heavy image/launch callbacks
-            cmd_base = raw_text.split()[0].split("@", 1)[0].lower() if (not is_callback and raw_text.startswith("/")) else ""
             is_heavy_cmd = bool(cmd_base in self._HEAVY_COMMANDS and self.heavy_cmd_cooldown > 0)
             is_heavy_cb = bool(cb_data and cb_data.startswith(self._HEAVY_CB_PREFIXES) and self.heavy_cb_cooldown > 0 and self.heavy_cmd_cooldown > 0)
             if is_heavy_cmd or is_heavy_cb:

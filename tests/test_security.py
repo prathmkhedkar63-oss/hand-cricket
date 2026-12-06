@@ -162,7 +162,7 @@ async def test_real_aiogram_buttons_and_commands_no_gather_typeerror(tmp_path):
          patch("bot.middlewares.auth_middleware.db", tmp_db), \
          patch("bot.services.stats_service.db", tmp_db), \
          patch("bot.handlers.player_handlers.db", tmp_db):
-        for idx, cb_data in enumerate(["hub:profile", "hub:stats", "hub:history", "hub:main", "rules:basics", "lb:wins"], 1):
+        for idx, cb_data in enumerate(["hub:profile", "hub:stats", "hub:card", "hub:main", "rules:basics", "lb:wins"], 1):
             sent_methods.clear()
             upd = Update.model_validate({
                 "update_id": idx,
@@ -790,3 +790,282 @@ async def test_dm_ball_antispam_tier1_tier2_retry_backoff_and_lean_auth(tmp_path
             assert await fast_dm_rl(ok_handler, msg, {"event_from_user": fast_user}) == "ok"
             t_now += 0.35
             msg.reply.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_full_admin_control_center_and_all_settings(tmp_path):
+    import json
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from aiogram.types import Message
+    from config.settings import settings
+    from database.json_manager import JSONDatabaseManager
+    from bot.handlers import admin_handlers, player_handlers
+    from bot.middlewares.auth_middleware import AuthMiddleware
+    from bot.middlewares.rate_limit_middleware import RateLimitMiddleware
+    from bot.services import admin_panel_service, settings_service, solo_tournament_service, game_service, host_tournament_service
+    from bot.services.media_service import MediaService
+    from bot.services.settings_service import AdminSettingsService, SETTING_SPECS
+    from game_engine.engine import GameEngine
+
+    iso_db = JSONDatabaseManager(data_dir=tmp_path / "admin_center")
+    await iso_db.save("users", {
+        "7001": {"user_id": 7001, "username": "player_alpha", "is_banned": False},
+        "7002": {"user_id": 7002, "username": "player_bravo", "is_banned": False},
+    })
+    await iso_db.save("statistics", {
+        "7001": {"matches_played": 5, "matches_won": 3, "total_runs": 120, "total_wickets": 2},
+    })
+
+    owner = MagicMock(id=999001, username=settings.SUPER_ADMIN_USERNAME.lstrip("@"))
+    if settings.SUPER_ADMIN_ID:
+        owner.id = settings.SUPER_ADMIN_ID
+    promo_admin = MagicMock(id=888555, username="helper_admin")
+    await iso_db.save("admins", {
+        "888555": {"user_id": 888555, "username": "helper_admin", "role": "admin", "is_active": True}
+    })
+
+    rl_inst = RateLimitMiddleware()
+    try:
+        with patch.object(settings_service, "db", iso_db), \
+             patch.object(admin_panel_service, "db", iso_db), \
+             patch.object(admin_handlers, "db", iso_db), \
+             patch.object(player_handlers, "db", iso_db), \
+             patch("bot.middlewares.auth_middleware.db", iso_db), \
+             patch("bot.services.stats_service.db", iso_db), \
+             patch("bot.services.tournament_service.db", iso_db), \
+             patch.object(solo_tournament_service, "db", iso_db), \
+             patch.object(host_tournament_service, "db", iso_db), \
+             patch.object(game_service, "db", iso_db):
+
+            # 1. /admin opens complete dashboard; /settings opens categorized settings
+            adm_msg = MagicMock(spec=Message, from_user=owner, chat=MagicMock(id=owner.id, type="private"), message_id=10, text="/admin")
+            adm_msg.answer = AsyncMock()
+            await admin_handlers.cmd_admin(adm_msg)
+            dash_txt = adm_msg.answer.call_args[0][0]
+            assert "SUPER ADMIN DASHBOARD" in dash_txt
+            dash_kb = adm_msg.answer.call_args.kwargs["reply_markup"]
+            flat_cbs = [btn.callback_data for row in dash_kb.inline_keyboard for btn in row]
+            for req_cb in ("admin:players", "admin:hosts", "admin:tournaments", "admin:matches", "admin:settings", "admin:broadcast", "admin:backup_menu", "admin:ram_clean"):
+                assert req_cb in flat_cbs
+
+            # 2. All 22 settings are exposed across modes/rules/spam/media & via /set
+            set_list_msg = MagicMock(spec=Message, from_user=owner, chat=MagicMock(id=owner.id, type="private"), message_id=11, text="/set")
+            set_list_msg.answer = AsyncMock()
+            await admin_handlers.cmd_set_setting(set_list_msg)
+            listed = set_list_msg.answer.call_args[0][0]
+            for key in SETTING_SPECS:
+                assert key in listed
+
+            # 3. Promoted admin cannot toggle owner-only bot_enabled, while Owner can
+            cb_denied = MagicMock(from_user=promo_admin, data="admin:tg:modes:bot_enabled", message=MagicMock(chat=MagicMock(id=promo_admin.id), edit_text=AsyncMock(), reply=AsyncMock()), answer=AsyncMock())
+            await admin_handlers.on_admin_callback(cb_denied)
+            assert "Bot Owner" in cb_denied.answer.call_args[0][0]
+
+            # Toggle maintenance_mode ON -> regular player blocked from launches, admin allowed
+            cb_maint = MagicMock(from_user=owner, data="admin:tg:modes:maintenance_mode", message=MagicMock(chat=MagicMock(id=owner.id), edit_text=AsyncMock(), reply=AsyncMock()), answer=AsyncMock())
+            await admin_handlers.on_admin_callback(cb_maint)
+            ok_user, reason_user, _ = await player_handlers._check_launch_gate("solo", 7001, "player_alpha")
+            assert ok_user is False and "Maintenance" in reason_user
+            ok_adm, _, _ = await player_handlers._check_launch_gate("solo", owner.id, owner.username)
+            assert ok_adm is True
+            # Disable maintenance, disable solo_mode -> everyone blocked from solo launch
+            await AdminSettingsService.set_setting("maintenance_mode", False)
+            await AdminSettingsService.set_setting("solo_mode_enabled", False)
+            ok_solo, solo_reason, _ = await player_handlers._check_launch_gate("solo", owner.id, owner.username)
+            assert ok_solo is False and "Solo" in solo_reason
+
+            # 4. Preset & custom pending-input update propagates to runtime services
+            cb_maxballs = MagicMock(from_user=owner, data="admin:sv:max_balls:24", message=MagicMock(chat=MagicMock(id=owner.id), edit_text=AsyncMock(), reply=AsyncMock()), answer=AsyncMock())
+            await admin_handlers.on_admin_callback(cb_maxballs)
+            assert (await iso_db.load("settings"))["max_balls"] == 24
+
+            cb_prompt = MagicMock(from_user=owner, data="admin:pr:turn_timeout_seconds", message=MagicMock(chat=MagicMock(id=owner.id), reply=AsyncMock()), answer=AsyncMock())
+            await admin_handlers.on_admin_callback(cb_prompt)
+            custom_msg = MagicMock(spec=Message, from_user=owner, chat=MagicMock(id=owner.id), text="45", message_id=15)
+            custom_msg.answer = AsyncMock()
+            assert admin_handlers._has_pending_admin_input(custom_msg) is True
+            await admin_handlers.on_pending_admin_input(custom_msg)
+            assert (await iso_db.load("settings"))["turn_timeout_seconds"] == 45
+            assert game_service.GameService.TURN_TIMEOUT_SECONDS == 45
+
+            # Anti-spam & media toggles sync live
+            await AdminSettingsService.set_setting("dm_digit_limit_seconds", 0.5)
+            assert rl_inst.dm_digit_limit_seconds == 0.5
+            await AdminSettingsService.set_setting("antispam_enabled", False)
+            assert rl_inst.enabled is False
+            await AdminSettingsService.set_setting("media_images_enabled", False)
+            await AdminSettingsService.set_setting("media_videos_enabled", False)
+            assert MediaService.IMAGES_ENABLED is False
+            assert MediaService.VIDEOS_ENABLED is False
+
+            dummy_bot = AsyncMock()
+            dummy_bot.send_message = AsyncMock(return_value=MagicMock(message_id=50))
+            dummy_bot.send_photo = AsyncMock()
+            dummy_bot.send_animation = AsyncMock()
+            await MediaService.send_generated_image(dummy_bot, -1001, b"x", "a.jpg", "text fallback")
+            await MediaService.send_video_or_animation(dummy_bot, -1001, "6", "six fallback")
+            dummy_bot.send_photo.assert_not_awaited()
+            dummy_bot.send_animation.assert_not_awaited()
+            assert dummy_bot.send_message.await_count == 2
+
+            # 5. Player ban/host/reset, match pause/override/cancel, JSON export & reset defaults
+            cb_ban = MagicMock(from_user=owner, data="admin:plb:7001:0", message=MagicMock(chat=MagicMock(id=owner.id), edit_text=AsyncMock(), reply=AsyncMock()), answer=AsyncMock())
+            await admin_handlers.on_admin_callback(cb_ban)
+            assert (await iso_db.load("users"))["7001"]["is_banned"] is True
+
+            cb_host = MagicMock(from_user=owner, data="admin:plh:7002:0", message=MagicMock(chat=MagicMock(id=owner.id), edit_text=AsyncMock(), reply=AsyncMock()), answer=AsyncMock())
+            await admin_handlers.on_admin_callback(cb_host)
+            assert (await iso_db.load("hosts"))["7002"]["is_active"] is True
+
+            live_m = GameEngine.create_match("m_adm_1", 7001, "player_alpha", 7002, "player_bravo", group_chat_id=-10099)
+            await game_service.GameService.save_match(live_m, flush_disk=True)
+            cb_pause = MagicMock(from_user=owner, data="admin:mtpr:m_adm_1", bot=dummy_bot, message=MagicMock(chat=MagicMock(id=owner.id), edit_text=AsyncMock(), reply=AsyncMock()), answer=AsyncMock())
+            await admin_handlers.on_admin_callback(cb_pause)
+            assert (await game_service.GameService.get_match("m_adm_1")).status.value == "paused"
+
+            cb_win = MagicMock(from_user=owner, data="admin:mtw2:m_adm_1", bot=dummy_bot, message=MagicMock(chat=MagicMock(id=owner.id), edit_text=AsyncMock(), reply=AsyncMock()), answer=AsyncMock())
+            await admin_handlers.on_admin_callback(cb_win)
+            assert "m_adm_1" not in await iso_db.load("active_matches")
+            assert "m_adm_1" not in await iso_db.load("matches")
+            audit_list = await iso_db.load("audit_logs")
+            ovr_logs = [a for a in audit_list if a.get("action") == "override_match_winner" and a.get("target") == "m_adm_1"]
+            assert ovr_logs and ovr_logs[-1]["details"]["winner_id"] == 7002
+
+            raw_export, fname = await admin_panel_service.AdminPanelService.build_export_json_bytes()
+            assert fname.endswith(".json")
+            assert "tables" in json.loads(raw_export.decode("utf-8"))
+
+            cb_rst = MagicMock(from_user=owner, data="admin:rst_ok", message=MagicMock(chat=MagicMock(id=owner.id), edit_text=AsyncMock(), reply=AsyncMock()), answer=AsyncMock())
+            await admin_handlers.on_admin_callback(cb_rst)
+            reset_s = await iso_db.load("settings")
+            assert reset_s["max_balls"] == settings.DEFAULT_MAX_BALLS
+            assert reset_s["solo_mode_enabled"] is True
+    finally:
+        RateLimitMiddleware.apply_runtime_settings(AdminSettingsService.get_defaults())
+        MediaService.IMAGES_ENABLED = True
+        MediaService.VIDEOS_ENABLED = True
+        game_service.GameService.TURN_TIMEOUT_SECONDS = 60
+        game_service.GameService.cleanup_match_cache("m_adm_1")
+        AuthMiddleware._settings_ver = (-1, -1)
+        admin_handlers._pending_admin_inputs.clear()
+
+
+@pytest.mark.asyncio
+async def test_health_unlimited_resilient_no_spam_and_reliable_inputs_commands(tmp_path, monkeypatch):
+    import asyncio
+    import time
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from aiogram.exceptions import TelegramNetworkError
+    from aiogram.types import CallbackQuery, Message, Update
+    from bot import setup_bot
+    from bot.handlers import admin_handlers, game_handlers
+    from bot.middlewares.rate_limit_middleware import RateLimitMiddleware
+    from bot.services.game_service import GameService
+    from config.settings import settings
+    from database.json_manager import JSONDatabaseManager
+    from game_engine.engine import GameEngine
+
+    # 1. /health has zero tick limit, survives >5 network errors, and completely bypasses RateLimitMiddleware
+    rl = RateLimitMiddleware()
+    ok_handler = AsyncMock(return_value="ok")
+    spam_uid = 994411
+    rl.muted_until[spam_uid] = time.time() + 60.0
+    dm_chat = MagicMock(id=spam_uid, type="private")
+    try:
+        for _ in range(20):
+            h_msg = MagicMock(spec=Message, text="/health", chat=dm_chat)
+            h_msg.reply = AsyncMock()
+            assert await rl(ok_handler, h_msg, {"event_from_user": MagicMock(id=spam_uid)}) == "ok"
+            h_msg.reply.assert_not_awaited()
+            hs_cb = MagicMock(spec=CallbackQuery, data=f"health_stop:{spam_uid}", message=MagicMock(chat=dm_chat))
+            hs_cb.answer = AsyncMock()
+            assert await rl(ok_handler, hs_cb, {"event_from_user": MagicMock(id=spam_uid)}) == "ok"
+    finally:
+        rl.muted_until.pop(spam_uid, None)
+
+    monkeypatch.setattr(admin_handlers, "_HEALTH_TICK_INTERVAL_SECONDS", 0.005)
+    monkeypatch.setattr(settings, "SUPER_ADMIN_ID", spam_uid)
+    fake_bot = MagicMock()
+    calls = {"n": 0}
+
+    async def _flaky_edit(**kwargs):
+        calls["n"] += 1
+        if calls["n"] <= 6:
+            raise TelegramNetworkError(method=MagicMock(), message="temp drop")
+        return True
+
+    fake_bot.edit_message_text = AsyncMock(side_effect=_flaky_edit)
+    h_owner_msg = MagicMock(spec=Message, text="/health", chat=dm_chat, bot=fake_bot)
+    h_owner_msg.from_user = MagicMock(id=spam_uid, username="OwnerHealth", full_name="Owner", first_name="Owner")
+    h_owner_msg.answer = AsyncMock(return_value=MagicMock(message_id=8801, chat=dm_chat))
+    real_sleep = asyncio.sleep
+    with patch("bot.handlers.admin_handlers.asyncio.sleep", side_effect=lambda _s: real_sleep(0.005)):
+        await admin_handlers.cmd_health(h_owner_msg)
+        for _ in range(40):
+            if calls["n"] >= 7:
+                break
+            await real_sleep(0.005)
+    assert admin_handlers.has_active_health_monitor(spam_uid) is True
+    assert calls["n"] >= 7
+    await admin_handlers.stop_health_monitor(spam_uid, reason="done")
+
+    # 2. Casual group chat & quick commands/digits do NOT silently drop valid commands or gameplay numbers
+    grp_chat = MagicMock(id=-100555666, type="supergroup")
+    p_user = MagicMock(id=994422)
+    for idx in range(12):
+        chat_msg = MagicMock(spec=Message, text=f"nice shot bro {idx}", chat=grp_chat)
+        chat_msg.reply = AsyncMock()
+        assert await rl(ok_handler, chat_msg, {"event_from_user": p_user}) == "ok"
+    assert p_user.id not in rl.muted_until
+
+    dm_p = MagicMock(id=994422, type="private")
+    assert await rl(ok_handler, MagicMock(spec=Message, text="6", chat=dm_p), {"event_from_user": p_user}) == "ok"
+    score_msg = MagicMock(spec=Message, text="/score", chat=grp_chat)
+    score_msg.reply = AsyncMock()
+    assert await rl(ok_handler, score_msg, {"event_from_user": p_user}) == "ok"
+    assert await rl(ok_handler, MagicMock(spec=Message, text="/Stats", chat=dm_p), {"event_from_user": p_user}) == "ok"
+
+    # 3. Case-insensitive Command dispatch + _in_flight_turns unlocked before prompt + helpful phase hint
+    bot, dp = setup_bot()
+    sent_methods = []
+
+    async def fake_req(b, method, **kwargs):
+        sent_methods.append(type(method).__name__)
+        return MagicMock(message_id=301, text="ok")
+
+    bot.session.make_request = AsyncMock(side_effect=fake_req)
+    iso_db = JSONDatabaseManager(data_dir=tmp_path / "cmd_case_test")
+    with patch("database.json_manager.db", iso_db), \
+         patch("bot.middlewares.auth_middleware.db", iso_db), \
+         patch("bot.services.stats_service.db", iso_db), \
+         patch("bot.handlers.player_handlers.db", iso_db):
+        upd = Update.model_validate({
+            "update_id": 901,
+            "message": {
+                "message_id": 901,
+                "date": int(time.time()),
+                "chat": {"id": 994433, "type": "private"},
+                "from": {"id": 994433, "is_bot": False, "first_name": "Case", "username": "case_user"},
+                "text": "/Start",
+            },
+        })
+        await dp.feed_update(bot, upd)
+    assert "SendMessage" in sent_methods
+
+    m_hint = GameEngine.create_match("m_hint_1", 994444, "BatWait", 994455, "BowlFirst", group_chat_id=-100888777)
+    GameService.active_matches[m_hint.match_id] = m_hint
+    GameService._refresh_match_indexes(m_hint)
+    try:
+        early_bat = MagicMock(spec=Message, text="4", chat=MagicMock(id=-100888777, type="supergroup"))
+        early_bat.from_user = MagicMock(id=994444)
+        early_bat.reply = AsyncMock(return_value=MagicMock(message_id=404))
+        await game_handlers.on_group_typed_input(early_bat, bot)
+        early_bat.reply.assert_awaited_once()
+        assert "Waiting for" in early_bat.reply.await_args.args[0]
+
+        GameService._in_flight_turns.add(m_hint.match_id)
+        await GameService.prompt_bowler(m_hint, bot)
+        assert m_hint.match_id not in GameService._in_flight_turns
+    finally:
+        GameService.cleanup_match_cache(m_hint.match_id)
+

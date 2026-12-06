@@ -32,6 +32,8 @@ async def update_settings(req: SystemSettingsUpdate, auth: dict = Depends(verify
     current = await db.load("settings")
     updated = {**current, **req.model_dump()}
     await db.save("settings", updated)
+    from bot.services.settings_service import AdminSettingsService
+    AdminSettingsService.apply_runtime(updated)
 
     await db.append("audit_logs", {
         "actor": auth.get("sub", "admin"),
@@ -50,12 +52,13 @@ async def get_audit_logs(limit: int = 50, auth: dict = Depends(verify_token)):
 @router.get("/overview")
 async def get_system_overview(request: Request, auth: dict = Depends(verify_token)):
     users = await db.load("users")
-    matches = await db.load_all_matches()
+    matches = await db.load("active_matches")
     tournaments = await db.load("tournaments")
     hosts = await db.load("hosts")
 
-    active_matches = [m for m in matches.values() if m.get("status") == "in_progress"]
-    completed_matches = [m for m in matches.values() if m.get("status") == "completed"]
+    match_vals = list(matches.values()) if isinstance(matches, dict) else []
+    active_matches = [m for m in match_vals if isinstance(m, dict) and m.get("status") in ("in_progress", "paused", "innings_break")]
+    completed_matches = 0
     active_tournaments = [t for t in tournaments.values() if t.get("status") in ["registration", "countdown", "active"]]
 
     now = time.time()
@@ -63,15 +66,15 @@ async def get_system_overview(request: Request, auth: dict = Depends(verify_toke
     month_ago = now - 2592000
 
     daily_active_players = len([u for u in users.values() if u.get("registered_at", 0) > day_ago])
-    monthly_matches = len([m for m in matches.values() if m.get("created_at", 0) > month_ago])
+    monthly_matches = len([m for m in match_vals if isinstance(m, dict) and m.get("created_at", 0) > month_ago])
 
     using_pg = db.using_external_db
     return {
         "total_players": len(users),
         "active_players": len(users),
-        "total_matches": len(matches),
+        "total_matches": len(match_vals),
         "ongoing_matches": len(active_matches),
-        "completed_matches": len(completed_matches),
+        "completed_matches": completed_matches,
         "total_tournaments": len(tournaments),
         "active_tournaments": len(active_tournaments),
         "total_hosts": len(hosts),

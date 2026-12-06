@@ -59,9 +59,24 @@ class JSONDatabaseManager:
             "wickets_limit": settings.DEFAULT_WICKETS_LIMIT,
             "max_balls": settings.DEFAULT_MAX_BALLS,
             "solo_countdown_seconds": settings.SOLO_TOURNAMENT_COUNTDOWN_SECONDS,
+            "turn_timeout_seconds": 60,
             "matchmaking_enabled": True,
             "dispute_auto_pause": True,
-            "bot_enabled": True
+            "bot_enabled": True,
+            "maintenance_mode": False,
+            "solo_mode_enabled": True,
+            "host_mode_enabled": True,
+            "bot_1v1_enabled": True,
+            "antispam_enabled": True,
+            "rate_limit_seconds": 0.4,
+            "dm_digit_limit_seconds": 0.25,
+            "dm_digit_flood_count": 12,
+            "heavy_cmd_cooldown": 2.0,
+            "media_images_enabled": True,
+            "media_videos_enabled": True,
+            "backup_interval_minutes": settings.BACKUP_INTERVAL_MINUTES,
+            "max_backup_copies": settings.MAX_BACKUP_COPIES,
+            "ram_soft_watermark_mb": 250.0,
         }
     }
 
@@ -108,13 +123,9 @@ class JSONDatabaseManager:
         return self._table_versions.get(table, 0)
 
     async def load_all_matches(self) -> Dict[str, Any]:
-        """Return merged view of archived `"matches"` and live `"active_matches"`."""
-        completed = await self.load("matches")
+        """Return currently live `"active_matches"` (completed match history is not stored)."""
         active = await self.load("active_matches")
-        merged = dict(completed) if isinstance(completed, dict) else {}
-        if isinstance(active, dict) and active:
-            merged.update(active)
-        return merged
+        return dict(active) if isinstance(active, dict) else {}
 
     def evict_cold_caches(self) -> int:
         """Evicts cold admin/log tables from in-memory cache so RAM stays lean on Render Free Tier."""

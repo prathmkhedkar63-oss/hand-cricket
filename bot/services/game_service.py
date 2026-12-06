@@ -28,7 +28,7 @@ class GameService:
     _turn_timers: Dict[str, asyncio.Task] = {}
     # Recent runs per innings for streak/achievement commentary
     _recent_innings_runs: Dict[str, list] = {}
-    # Buffered balls flushed to disk at over end / innings break / match end (#11 zero-lag batching)
+    # Kept empty for backwards telemetry compatibility; previous ball events are not stored
     _pending_balls: list = []
     # Psychological history buffers for 1v1 Bot matches
     _bot_human_bat_history: Dict[str, List[int]] = {}
@@ -43,6 +43,7 @@ class GameService:
     _last_busy_react_ts: Dict[str, float] = {}
     _bot_prompt_ready_at: Dict[str, float] = {}
     _warned_turn_keys: Dict[str, Tuple[int, int]] = {}
+    _recovered_once: bool = False
     _post_cleanup_task: Optional[asyncio.Task] = None
     TURN_TIMEOUT_SECONDS: int = 60
     POSITIVE_REACTIONS: List[str] = ["🔥", "⚡", "👏", "👍", "🎉", "💯", "🤩"]
@@ -94,14 +95,8 @@ class GameService:
 
     @classmethod
     async def flush_pending_balls(cls):
-        """Flushes buffered ball events to ball_history.json in a single atomic write."""
-        if not cls._pending_balls:
-            return
-        batch = list(cls._pending_balls)
+        """Clears any transient buffered ball events without storing ball history."""
         cls._pending_balls.clear()
-        history = await db.load("ball_history")
-        history.extend(batch)
-        await db.save("ball_history", history)
 
     @classmethod
     def cancel_turn_timer(cls, match_id: str):
@@ -127,12 +122,13 @@ class GameService:
                 idx_map.pop(k, None)
 
     @classmethod
-    def get_active_match_for_group(cls, chat_id: int) -> Optional[MatchState]:
+    def get_active_match_for_group(cls, chat_id: int, include_paused: bool = False) -> Optional[MatchState]:
+        allowed = (MatchStatus.IN_PROGRESS, MatchStatus.PAUSED, MatchStatus.INNINGS_BREAK) if include_paused else (MatchStatus.IN_PROGRESS,)
         m = cls._idx_by_group.get(chat_id)
-        if m is not None and cls.active_matches.get(m.match_id) is m and m.group_chat_id == chat_id and m.status == MatchStatus.IN_PROGRESS:
+        if m is not None and cls.active_matches.get(m.match_id) is m and m.group_chat_id == chat_id and m.status in allowed:
             return m
         for match in cls.active_matches.values():
-            if match.status == MatchStatus.IN_PROGRESS and match.group_chat_id == chat_id:
+            if match.status in allowed and match.group_chat_id == chat_id:
                 cls._refresh_match_indexes(match)
                 return match
         return None
@@ -231,55 +227,94 @@ class GameService:
         await cls._safe_delete_message(bot, chat_id, msg_id)
 
     @classmethod
+    async def ensure_recovered(cls) -> None:
+        if not cls._recovered_once or not cls.active_matches:
+            await cls.recover_active_matches()
+
+    @classmethod
     async def recover_active_matches(cls):
-        """Reloads any IN_PROGRESS matches from DB into active_matches after a restart."""
-        for table in ("active_matches", "matches"):
-            matches_db = await db.load(table)
-            if not isinstance(matches_db, dict):
+        """Reloads any IN_PROGRESS matches from active_matches DB into memory after a restart."""
+        cls._recovered_once = True
+        matches_db = await db.load("active_matches")
+        if not isinstance(matches_db, dict):
+            return
+        for mid, m_data in matches_db.items():
+            if mid in cls.active_matches or not isinstance(m_data, dict):
                 continue
-            for mid, m_data in matches_db.items():
-                if mid in cls.active_matches:
+            try:
+                match = MatchState(**m_data)
+                if match.status in (MatchStatus.IN_PROGRESS, MatchStatus.PAUSED, MatchStatus.INNINGS_BREAK):
+                    cls.active_matches[mid] = match
+                    cls._refresh_match_indexes(match)
+            except Exception:
+                continue
+
+    @classmethod
+    async def purge_previous_match_data(cls, max_active_age_seconds: Optional[float] = 21600.0) -> Dict[str, int]:
+        """
+        Clears stored previous match archives, ball history, finished/stale active_matches
+        leftovers, and legacy `recent_matches` blobs while keeping active games & stats.
+        """
+        cls._pending_balls.clear()
+        summary = {"matches_cleared": 0, "balls_cleared": 0, "stale_active_cleared": 0, "stats_cleaned": 0}
+
+        matches_db = await db.load("matches")
+        if isinstance(matches_db, dict) and matches_db:
+            summary["matches_cleared"] = len(matches_db)
+            await db.save("matches", {})
+
+        balls_db = await db.load("ball_history")
+        if isinstance(balls_db, list) and balls_db:
+            summary["balls_cleared"] = len(balls_db)
+            await db.save("ball_history", [])
+        elif isinstance(balls_db, dict) and balls_db:
+            summary["balls_cleared"] = len(balls_db)
+            await db.save("ball_history", [])
+
+        active_db = await db.load("active_matches")
+        if isinstance(active_db, dict) and active_db:
+            live_statuses = {
+                MatchStatus.IN_PROGRESS.value,
+                MatchStatus.PAUSED.value,
+                MatchStatus.INNINGS_BREAK.value,
+            }
+            now = time.time()
+            cleaned_active = {}
+            for mid, m in active_db.items():
+                if not isinstance(m, dict) or m.get("status") not in live_statuses:
                     continue
-                try:
-                    match = MatchState(**m_data)
-                    if match.status in (MatchStatus.IN_PROGRESS, MatchStatus.PAUSED, MatchStatus.INNINGS_BREAK):
-                        cls.active_matches[mid] = match
-                        cls._refresh_match_indexes(match)
-                except Exception:
-                    continue
+                if max_active_age_seconds is not None:
+                    ts = float(m.get("updated_at") or m.get("created_at") or 0.0)
+                    if ts <= 0 or (now - ts) > max_active_age_seconds:
+                        continue
+                cleaned_active[mid] = m
+            removed = len(active_db) - len(cleaned_active)
+            if removed > 0:
+                summary["stale_active_cleared"] = removed
+                await db.save("active_matches", cleaned_active)
+
+        stats_db = await db.load("statistics")
+        if isinstance(stats_db, dict) and stats_db:
+            dirty_stats = False
+            for rec in stats_db.values():
+                if isinstance(rec, dict) and "recent_matches" in rec:
+                    rec.pop("recent_matches", None)
+                    summary["stats_cleaned"] += 1
+                    dirty_stats = True
+            if dirty_stats:
+                await db.save("statistics", stats_db)
+
+        if hasattr(db, "_evict_tables"):
+            db._evict_tables(["matches", "ball_history"])
+        return summary
 
     @classmethod
     async def cleanup_match_db(cls, match_id: str, max_completed_matches: int = 20, max_completed_tournaments: int = 30):
         """
-        Auto-deletes ball_history records for a completed match and prunes old
-        completed matches/tournaments beyond retention limits so RAM/disk stay lean.
+        Prunes finished match leftovers and old completed tournaments beyond retention
+        limits so RAM and storage stay lean without retaining previous match logs.
         """
-        cls._pending_balls = [b for b in cls._pending_balls if b.get("match_id") != match_id]
-        history = await db.load("ball_history")
-        if isinstance(history, list):
-            cleaned = [b for b in history if not (isinstance(b, dict) and b.get("match_id") == match_id)]
-            if len(cleaned) != len(history):
-                await db.save("ball_history", cleaned)
-        elif isinstance(history, dict):
-            keys_to_del = [k for k, v in history.items() if isinstance(v, dict) and v.get("match_id") == match_id]
-            if keys_to_del:
-                for k in keys_to_del:
-                    history.pop(k, None)
-                await db.save("ball_history", history)
-
-        matches_db = await db.load("matches")
-        if isinstance(matches_db, dict):
-            done_statuses = {MatchStatus.COMPLETED.value, MatchStatus.TIED.value, MatchStatus.ABANDONED.value}
-            completed = [
-                (mid, m.get("updated_at", m.get("created_at", 0.0)))
-                for mid, m in matches_db.items()
-                if isinstance(m, dict) and m.get("status") in done_statuses
-            ]
-            if len(completed) > max_completed_matches:
-                completed.sort(key=lambda item: item[1])
-                for mid, _ in completed[:len(completed) - max_completed_matches]:
-                    matches_db.pop(mid, None)
-                await db.save("matches", matches_db)
+        cls._pending_balls.clear()
 
         tournaments_db = await db.load("tournaments")
         if isinstance(tournaments_db, dict):
@@ -338,12 +373,14 @@ class GameService:
                 cls._post_cleanup_task = None
 
         task.add_done_callback(_clear_ref)
-        if hasattr(db, "_evict_tables"):
-            db._evict_tables(["matches"])
 
     @classmethod
     def start_turn_timer(cls, match_id: str, role: str, bot: Bot, timeout_seconds: Optional[int] = None):
         cls.cancel_turn_timer(match_id)
+        if timeout_seconds is None:
+            cached_s = getattr(db, "_cache", {}).get("settings") if hasattr(db, "_cache") else None
+            if isinstance(cached_s, dict) and cached_s.get("turn_timeout_seconds"):
+                cls.TURN_TIMEOUT_SECONDS = max(15, min(300, int(cached_s["turn_timeout_seconds"])))
         timeout = timeout_seconds if timeout_seconds is not None else cls.TURN_TIMEOUT_SECONDS
         task = asyncio.create_task(cls._turn_timer_worker(match_id, role, bot, timeout))
         cls._turn_timers[match_id] = task
@@ -432,7 +469,7 @@ class GameService:
 
             if match.group_chat_id:
                 warn_text = (
-                    f"⏱️ <b>TURN TIMEOUT (60s)!</b>\n"
+                    f"⏱️ <b>TURN TIMEOUT ({timeout_seconds}s)!</b>\n"
                     f"⚠️ Warning <b>{warnings}/3</b> for {role.title()} {offender_tag} ({delta_str})\n"
                 )
                 if res.get("needs_appointment"):
@@ -593,17 +630,13 @@ class GameService:
         if match_id in cls.active_matches:
             return cls.active_matches[match_id]
 
-        for table in ("active_matches", "matches"):
-            matches_db = await db.load(table)
-            if not isinstance(matches_db, dict):
-                continue
-            if match_id in matches_db:
-                match_data = matches_db[match_id]
-                match = MatchState(**match_data)
-                if match.status in (MatchStatus.IN_PROGRESS, MatchStatus.PAUSED, MatchStatus.INNINGS_BREAK):
-                    cls.active_matches[match_id] = match
-                    cls._refresh_match_indexes(match)
-                return match
+        matches_db = await db.load("active_matches")
+        if isinstance(matches_db, dict) and match_id in matches_db:
+            match = MatchState(**matches_db[match_id])
+            if match.status in (MatchStatus.IN_PROGRESS, MatchStatus.PAUSED, MatchStatus.INNINGS_BREAK):
+                cls.active_matches[match_id] = match
+                cls._refresh_match_indexes(match)
+            return match
         return None
 
     @classmethod
@@ -616,19 +649,13 @@ class GameService:
             cls.active_matches.pop(match.match_id, None)
             cls._drop_match_indexes(match.match_id)
         if flush_disk:
-            match_dump = match.model_dump()
+            active_db = await db.load("active_matches")
             if is_active:
-                active_db = await db.load("active_matches")
-                active_db[match.match_id] = match_dump
+                active_db[match.match_id] = match.model_dump()
                 await db.save("active_matches", active_db)
-            else:
-                active_db = await db.load("active_matches")
-                if match.match_id in active_db:
-                    del active_db[match.match_id]
-                    await db.save("active_matches", active_db)
-                matches_db = await db.load("matches")
-                matches_db[match.match_id] = match_dump
-                await db.save("matches", matches_db)
+            elif isinstance(active_db, dict) and match.match_id in active_db:
+                del active_db[match.match_id]
+                await db.save("active_matches", active_db)
 
     @classmethod
     async def start_new_match(
@@ -795,6 +822,8 @@ class GameService:
             except Exception as e:
                 logger.error(f"Failed to send Go-to-DM prompt in group: {e}")
 
+        # Unlock in-flight turn guard right before prompting human bowler so replies after seeing prompt are never dropped
+        cls._in_flight_turns.discard(match.match_id)
         tasks = [_send_dm()]
         if match.group_chat_id and match.group_chat_id != bowler_id:
             tasks.append(cls._delete_last_prompt(match.match_id, match.group_chat_id, bot))
@@ -842,6 +871,8 @@ class GameService:
                 except Exception as e:
                     logger.error(f"Failed to send batting prompt to group: {e}")
 
+            # Unlock turn guard right before prompting human batsman so fast replies to the prompt always register
+            cls._in_flight_turns.discard(match.match_id)
             await asyncio.gather(
                 cls._delete_last_prompt(match.match_id, match.group_chat_id, bot),
                 _send_bat_prompt(),
@@ -1054,8 +1085,7 @@ class GameService:
 
         cls.cancel_turn_timer(match_id)
 
-        # Buffer ball in memory; update in-memory match cache immediately
-        cls._pending_balls.append(ball.model_dump())
+        # Update in-memory match cache immediately; disk flush occurs on over/innings/match end
         is_over_end = (
             (match.solo_completed_overs > prev_completed_overs)
             if match.is_solo_rotation
@@ -1078,8 +1108,6 @@ class GameService:
             if not should_flush:
                 return
             try:
-                if not is_match_end and len(cls._pending_balls) >= 120:
-                    await cls.flush_pending_balls()
                 await cls.save_match(match, flush_disk=True)
             except Exception as e:
                 logger.warning(f"Non-fatal match persistence hiccup for {match_id}: {e}")
@@ -1286,7 +1314,14 @@ class GameService:
         if not t:
             return
 
-        if t["mode"] == "solo":
+        if match.winner_id:
+            t["last_winner_id"] = match.winner_id
+            t["last_winner_username"] = match.winner_username
+            if t.get("mode") != "solo":
+                await db.save("tournaments", tournaments)
+                return
+
+        if t.get("mode") == "solo":
             if match.is_solo_rotation or t.get("solo_rotation"):
                 t["status"] = "completed"
                 t["completed_at"] = time.time()

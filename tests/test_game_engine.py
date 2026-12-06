@@ -317,10 +317,12 @@ async def test_typed_inputs_dm_button_reactions_and_challenge_bot():
     good_msg.react.assert_awaited_once()
 
     GameService.cleanup_match_cache(m_id)
+    from database.json_manager import db
+    await db.delete("active_matches", m_id)
 
 
 @pytest.mark.asyncio
-async def test_dynamic_scoreboard_images_and_db_auto_cleanup():
+async def test_dynamic_scoreboard_images_and_db_auto_cleanup(tmp_path):
     import uuid
     from game_engine.scoreboard_image import ScoreboardImageGenerator
     from bot.services.game_service import GameService
@@ -361,13 +363,22 @@ async def test_dynamic_scoreboard_images_and_db_auto_cleanup():
     assert match_bytes.startswith(b"\xff\xd8\xff")
     assert len(match_bytes) < 220 * 1024
 
-    # Verify DB auto-cleanup removes ball_history for completed match
-    history = await db.load("ball_history")
-    history.append({"match_id": m_id, "runs_scored": 6})
-    await db.save("ball_history", history)
-    await GameService.cleanup_match_db(m_id)
-    after = await db.load("ball_history")
-    assert not any(isinstance(v, dict) and v.get("match_id") == m_id for v in after)
+    # Verify purge_previous_match_data clears legacy archives & ball_history without dropping career stats
+    from database.json_manager import JSONDatabaseManager
+    purge_db = JSONDatabaseManager(data_dir=tmp_path / "purge_tmp")
+    await purge_db.save("matches", {m_id: {"match_id": m_id, "status": "completed"}})
+    await purge_db.save("ball_history", [{"match_id": m_id, "runs_scored": 6}])
+    await purge_db.save("statistics", {"1": {"total_runs": 50, "recent_matches": [{"match_id": m_id}]}})
+    with patch("bot.services.game_service.db", purge_db):
+        purge_res = await GameService.purge_previous_match_data()
+    assert purge_res["matches_cleared"] == 1
+    assert purge_res["balls_cleared"] == 1
+    assert purge_res["stats_cleaned"] == 1
+    assert await purge_db.load("matches") == {}
+    assert await purge_db.load("ball_history") == []
+    p1_after = (await purge_db.load("statistics")).get("1", {})
+    assert p1_after.get("total_runs") == 50
+    assert "recent_matches" not in p1_after
 
     # Verify all mapped MP4 clips exist in assets/videos/
     from bot.services.media_service import MediaService
@@ -464,6 +475,8 @@ async def test_anti_pm_lockout_hidden_bowler_no_score_in_commentary_and_45s_ping
     assert any("15s left" in txt for txt in sent_texts)
     assert any("TURN TIMEOUT" in txt for txt in sent_texts)
     GameService.cleanup_match_cache(m_timer.match_id)
+    from database.json_manager import db
+    await db.delete("active_matches", m_timer.match_id)
 
 
 @pytest.mark.asyncio
@@ -705,6 +718,8 @@ async def test_score_image_fix_html_caption_and_cpu_ram_optimizations():
         score_msg.answer.assert_not_awaited()
     finally:
         GameService.cleanup_match_cache(m.match_id)
+        from database.json_manager import db
+        await db.delete("active_matches", m.match_id)
 
     # 2. Safe HTML caption splitter never truncates mid-tag on >1024-char messages
     long_html = "\n".join(f"{i}. <a href=\"tg://user?id={1000+i}\">Player{i}</a> — <b>{i*5} runs</b>" for i in range(40))
@@ -847,6 +862,7 @@ async def test_elo_ranks_clutch_badges_and_transient_cleanup():
         tbot.delete_message.assert_awaited()
         assert m_tm.match_id not in GameService._transient_msgs
         GameService.cleanup_match_cache(m_tm.match_id)
+        await db.delete("active_matches", m_tm.match_id)
     finally:
         for tbl in ("users", "statistics"):
             tbl_data = await db.load(tbl)
@@ -916,6 +932,8 @@ async def test_new_video_clips_partnership_bowler_and_batters_enter():
         assert any("INNINGS BREAK" in cap for cap in anim_captions)
     finally:
         GameService.cleanup_match_cache(m.match_id)
+        from database.json_manager import db
+        await db.delete("active_matches", m.match_id)
 
 
 def test_ram_optimization_cache_eviction_and_pruning(tmp_path):
@@ -1029,13 +1047,16 @@ async def test_fast_concurrent_gameplay_and_cached_media_paths():
         dm_msg.reply.assert_awaited_once()
     finally:
         GameService.cleanup_match_cache(m.match_id)
+        from database.json_manager import db
+        await db.delete("active_matches", m.match_id)
 
 
 @pytest.mark.asyncio
 async def test_tie_timer_super_over_paused_recovery_and_html_escaping():
     import uuid
     from unittest.mock import AsyncMock, MagicMock, patch
-    from bot.handlers.player_handlers import _build_history_text, on_leaderboard_image
+    from bot.handlers.player_handlers import cmd_history, _build_stats_text
+    from bot.handlers.player_handlers import on_leaderboard_image
     from bot.services.game_service import GameService
     from bot.services.stats_service import StatsService
     from database.json_manager import db
@@ -1143,22 +1164,17 @@ async def test_tie_timer_super_over_paused_recovery_and_html_escaping():
             assert tied_match.status == MatchStatus.IN_PROGRESS
             p_bowl.assert_awaited()
 
-        # 4. _build_history_text includes Solo Rotation matches and escapes text
-        matches_db = await db.load("matches")
-        matches_db[mid_solo] = {
-            "match_id": mid_solo,
-            "player1_id": 401,
-            "player1_username": "SoloA",
-            "player2_id": 402,
-            "player2_username": "SoloB",
-            "is_solo_rotation": True,
-            "solo_player_stats": {"499": {"runs": 18, "balls": 6}},
-            "result_text": "Won by <Champ&1>",
-            "created_at": 9999999999.0,
-        }
-        await db.save("matches", matches_db)
-        hist = await _build_history_text(499)
-        assert "Won by &lt;Champ&amp;1&gt;" in hist
+        # 4. Career stats strip legacy recent_matches cleanly and cmd_history falls back to career stats
+        clean_stat = StatsService._ensure_stats_fields({"total_runs": 18, "recent_matches": [{"match_id": mid_solo}]})
+        assert "recent_matches" not in clean_stat
+        hist_msg = MagicMock()
+        hist_msg.from_user = MagicMock(id=499)
+        hist_msg.chat = MagicMock(id=499, type="private")
+        hist_msg.answer = AsyncMock()
+        hist_msg.reply = AsyncMock()
+        await cmd_history(hist_msg)
+        replied_txt = hist_msg.reply.call_args[0][0] if hist_msg.reply.await_args else hist_msg.answer.call_args[0][0]
+        assert "career stats" in replied_txt.lower()
 
         # 5. StatsService.refresh_leaderboards tolerates malformed dict entries & on_leaderboard_image supports high/winpct/streak
         stats_db = await db.load("statistics")
@@ -1183,10 +1199,13 @@ async def test_tie_timer_super_over_paused_recovery_and_html_escaping():
     finally:
         for mid in (mid_paused, mid_tied, mid_solo):
             GameService.cleanup_match_cache(mid)
-        m_all = await db.load("matches")
+        active_all = await db.load("active_matches")
+        active_dirty = False
         for mid in (mid_paused, mid_tied, mid_solo):
-            m_all.pop(mid, None)
-        await db.save("matches", m_all)
+            if active_all.pop(mid, None) is not None:
+                active_dirty = True
+        if active_dirty:
+            await db.save("active_matches", active_all)
 
 
 @pytest.mark.asyncio
@@ -1249,6 +1268,8 @@ async def test_o1_match_indexes_slab_cache_and_tournament_pruning(tmp_path):
             GameService.cleanup_match_cache(m_dm.match_id)
     finally:
         GameService.cleanup_match_cache(m.match_id)
+        from database.json_manager import db
+        await db.delete("active_matches", m.match_id)
 
     # 2. _card_slab_patch populates during render and clears cleanly
     clear_render_caches()
@@ -1285,7 +1306,6 @@ async def test_layout_base_caches_active_match_split_recent_history_and_dm_cache
     from bot.services.game_service import GameService
     from bot.services.stats_service import StatsService
     from bot.services.media_service import MediaService
-    from bot.handlers.player_handlers import _build_history_text
     from game_engine.scoreboard_image import (
         ScoreboardImageGenerator,
         _over_layout_base,
@@ -1310,7 +1330,7 @@ async def test_layout_base_caches_active_match_split_recent_history_and_dm_cache
     assert _over_layout_base.cache_info().currsize == 0
     assert _player_layout_base.cache_info().currsize == 0
 
-    # 2. Active matches persist to "active_matches" and move to "matches" + O(1) recent_matches on finish
+    # 2. Active matches persist only to "active_matches"; finished matches update career stats without saving archives
     iso_db = JSONDatabaseManager(data_dir=tmp_path / "split_history")
     with patch("bot.services.game_service.db", iso_db), \
          patch("bot.services.stats_service.db", iso_db), \
@@ -1328,22 +1348,12 @@ async def test_layout_base_caches_active_match_split_recent_history_and_dm_cache
         await StatsService.update_match_stats(m)
 
         assert "m_layout_1" not in await iso_db.load("active_matches")
-        assert "m_layout_1" in await iso_db.load("matches")
+        assert await iso_db.load("matches") == {}
+        assert await iso_db.load("ball_history") == []
         p1_stats = (await iso_db.load("statistics")).get("111", {})
-        assert len(p1_stats.get("recent_matches", [])) == 1
-
-        # Verify _build_history_text reads statistics.recent_matches directly without loading "matches"
-        orig_load = iso_db.load
-        loaded_tables = []
-
-        async def _spy_load(tbl, *a, **kw):
-            loaded_tables.append(tbl)
-            return await orig_load(tbl, *a, **kw)
-
-        with patch.object(iso_db, "load", side_effect=_spy_load):
-            hist = await _build_history_text(111)
-        assert "P1" in hist and "P1 won by 10 runs!" in hist
-        assert "matches" not in loaded_tables
+        assert p1_stats.get("matches_played") == 1
+        assert p1_stats.get("matches_won") == 1
+        assert "recent_matches" not in p1_stats
 
     # 3. DM verification cache skips redundant send_chat_action for same bot, isolates different bots
     open_bot = MagicMock()

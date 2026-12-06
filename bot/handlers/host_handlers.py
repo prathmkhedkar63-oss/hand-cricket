@@ -6,7 +6,7 @@ import re
 from typing import Optional, Tuple, List
 from aiogram import Router, F, Bot
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
-from aiogram.filters import Command
+from bot.handlers import Command
 from database.json_manager import db
 from config.settings import settings
 from bot.services.host_tournament_service import HostTournamentService
@@ -926,8 +926,8 @@ async def cmd_host_matches(message: Message):
         await reply_command(message, "🚫 Unauthorized.")
         return
 
-    matches = await db.load_all_matches()
-    text = f"⚔️ <b>MATCHES OVERVIEW</b>\n\n"
+    matches = await db.load("active_matches")
+    text = f"⚔️ <b>LIVE MATCHES ({len(matches)})</b>\n\n"
     count = 0
     for mid, m in reversed(list(matches.items())):
         count += 1
@@ -939,7 +939,7 @@ async def cmd_host_matches(message: Message):
             break
 
     if count == 0:
-        text += "No matches recorded yet."
+        text += "No live matches in progress right now."
     await reply_command(message, text, parse_mode="HTML")
 
 @router.message(Command("hostannounce"))
@@ -1261,8 +1261,11 @@ async def on_host_callback(callback: CallbackQuery, bot: Bot):
             await GameService._delete_last_prompt(target.match_id, target.group_chat_id, bot)
             target.status = MatchStatus.ABANDONED if action == "reset_match" else MatchStatus.COMPLETED
             target.result_text = "Reset manually by tournament host." if action == "reset_match" else "Ended manually by tournament host."
+            if action == "end_match" and target.tournament_id and target.winner_id and target.tournament_id in tournaments:
+                tournaments[target.tournament_id]["last_winner_id"] = target.winner_id
+                tournaments[target.tournament_id]["last_winner_username"] = target.winner_username
+                await db.save("tournaments", tournaments)
             GameService.cleanup_match_cache(target.match_id)
-            await GameService.flush_pending_balls()
             await GameService.save_match(target)
             msg_done = "Match reset! You can now start a fresh match." if action == "reset_match" else "Match ended."
             await callback.answer(msg_done, show_alert=True)
@@ -1279,42 +1282,28 @@ async def on_host_callback(callback: CallbackQuery, bot: Bot):
         await callback.answer()
         return
 
-    # Action 7: Match History / Winner / Next Round / Finish Tournament
+    # Action 7: Winner / Next Round / Finish Tournament
     elif action == "history":
-        if not tid:
-            await callback.answer("No tournament selected.", show_alert=True)
-            return
-        matches = await db.load_all_matches()
-        t_matches = [m for m in reversed(list(matches.values())) if m.get("tournament_id") == tid][:10]
-        if not t_matches:
-            await callback.answer("No matches recorded for this tournament yet.", show_alert=True)
-            return
-        lines = [f"📜 <b>MATCH HISTORY ({html.escape(tid)}):</b>\n"]
-        for m in t_matches:
-            p1 = html.escape(str(m.get("player1_username") or "Player 1"))
-            p2 = html.escape(str(m.get("player2_username") or "Player 2"))
-            st = html.escape(str(m.get("status") or "unknown").upper())
-            lines.append(f"• <code>{html.escape(str(m.get('match_id')))}</code>: @{p1} vs @{p2} [{st}]")
-        await callback.message.reply("\n".join(lines), parse_mode="HTML")
-        await callback.answer()
+        await callback.answer("Previous match history is not stored — only live matches and career stats are kept.", show_alert=True)
         return
 
     elif action == "dec_winner":
         if not tid or tid not in tournaments:
             await callback.answer("Tournament not found.", show_alert=True)
             return
-        matches = await db.load_all_matches()
-        winner_m = None
-        for m in reversed(list(matches.values())):
-            if m.get("tournament_id") == tid and m.get("status") == MatchStatus.COMPLETED.value and m.get("winner_id"):
-                winner_m = m
-                break
-        if not winner_m:
+        t_obj = tournaments[tid]
+        winner_id = t_obj.get("last_winner_id") or t_obj.get("champion_id")
+        winner_username = t_obj.get("last_winner_username") or t_obj.get("champion_username")
+        if not winner_id:
+            target = await _find_tournament_active_match(tid)
+            if target and target.winner_id:
+                winner_id = target.winner_id
+                winner_username = target.winner_username
+        if not winner_id:
             await callback.answer("No completed match with a winner found yet in this tournament.", show_alert=True)
             return
-        t_obj = tournaments[tid]
-        t_obj["champion_id"] = winner_m["winner_id"]
-        t_obj["champion_username"] = winner_m.get("winner_username")
+        t_obj["champion_id"] = winner_id
+        t_obj["champion_username"] = winner_username
         t_obj["status"] = "completed"
         t_obj["completed_at"] = time.time()
         await db.save("tournaments", tournaments)

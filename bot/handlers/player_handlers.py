@@ -7,13 +7,15 @@ import re
 from datetime import datetime
 from aiogram import Router, F, Bot
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
-from aiogram.filters import Command
+from bot.handlers import Command
 from database.json_manager import db
+from config.settings import settings
 from bot.services.stats_service import StatsService, resolve_player_name, format_user_tag
 from bot.services.tournament_service import TournamentService
 from bot.services.solo_tournament_service import SoloTournamentService
 from bot.services.game_service import GameService
 from bot.services.media_service import MediaService, reply_command
+from bot.services.settings_service import AdminSettingsService
 from bot.middlewares.auth_middleware import is_admin_user
 from game_engine.models import MatchStatus
 from game_engine.scoreboard import ScoreboardFormatter
@@ -47,6 +49,24 @@ async def _show_or_edit(callback: CallbackQuery, text: str, reply_markup=None):
         pass
     if callback.message:
         await callback.message.answer(text, reply_markup=reply_markup, parse_mode="HTML")
+
+
+async def _check_launch_gate(mode_key: str, user_id: int, username: str = "") -> tuple:
+    """Enforce Admin maintenance, matchmaking, and per-mode launch switches."""
+    s = await AdminSettingsService.load_settings()
+    if s.get("maintenance_mode", False) and not await is_admin_user(user_id, username):
+        return False, "🔧 Bot is in Maintenance Mode right now. New games are paused!", s
+    if not s.get("matchmaking_enabled", True):
+        return False, "🚫 Public matchmaking is currently paused by Admin.", s
+    mode_map = {
+        "solo": ("solo_mode_enabled", "🚫 Solo Tournaments are currently disabled in Admin Settings."),
+        "host": ("host_mode_enabled", "🚫 Host Tournaments are currently disabled in Admin Settings."),
+        "bot_1v1": ("bot_1v1_enabled", "🚫 Smart Bot 1v1 is currently disabled in Admin Settings."),
+    }
+    flag_info = mode_map.get(mode_key)
+    if flag_info and not s.get(flag_info[0], True):
+        return False, flag_info[1], s
+    return True, "", s
 
 
 RULEBOOK_PAGES = {
@@ -187,12 +207,16 @@ async def cmd_start(message: Message, bot: Bot):
 @router.callback_query(F.data == "menu:start_solo")
 async def on_menu_start_solo(callback: CallbackQuery, bot: Bot):
     chat_id = callback.message.chat.id
+    user = callback.from_user
+    allowed, deny_msg, sys_s = await _check_launch_gate("solo", user.id, user.username or "")
+    if not allowed:
+        await callback.answer(deny_msg, show_alert=True)
+        return
     launch_key = ("solo", chat_id)
     if launch_key in _pending_launches or await has_active_group_session(chat_id):
         await callback.answer("⚠️ A game or tournament is already active in this group!", show_alert=True)
         return
 
-    user = callback.from_user
     username = resolve_player_name(user)
 
     if not await MediaService.ensure_dm_open(bot, user.id):
@@ -209,16 +233,18 @@ async def on_menu_start_solo(callback: CallbackQuery, bot: Bot):
 
         t_id = f"solo_{uuid.uuid4().hex[:6]}"
         t_name = f"Solo Arena #{t_id[-4:]}"
+        cd_secs = int(sys_s.get("solo_countdown_seconds", settings.SOLO_TOURNAMENT_COUNTDOWN_SECONDS))
+        default_balls = int(sys_s.get("max_balls", settings.DEFAULT_MAX_BALLS))
 
         # Create solo tournament in this group
         await TournamentService.create_tournament(
             tournament_id=t_id,
             name=t_name,
-            description="Automated 120s solo tournament (1-6)",
+            description=f"Automated {cd_secs}s solo tournament (1-6)",
             mode="solo",
             group_chat_id=chat_id,
             creator_id=user.id,
-            max_balls=36
+            max_balls=default_balls
         )
 
         # Auto-register creator
@@ -236,18 +262,23 @@ async def on_menu_start_solo(callback: CallbackQuery, bot: Bot):
 @router.callback_query(F.data == "menu:start_tourn")
 async def on_menu_start_tourn(callback: CallbackQuery, bot: Bot):
     chat_id = callback.message.chat.id
+    user = callback.from_user
+    allowed, deny_msg, sys_s = await _check_launch_gate("host", user.id, user.username or "")
+    if not allowed:
+        await callback.answer(deny_msg, show_alert=True)
+        return
     launch_key = ("tourn", chat_id)
     if launch_key in _pending_launches or await has_active_group_session(chat_id):
         await callback.answer("⚠️ A game or tournament is already active in this group!", show_alert=True)
         return
 
-    user = callback.from_user
     username = resolve_player_name(user)
 
     _pending_launches.add(launch_key)
     try:
         t_id = f"tourn_{uuid.uuid4().hex[:6]}"
         t_name = f"Championship Trophy #{t_id[-4:]}"
+        default_balls = int(sys_s.get("max_balls", settings.DEFAULT_MAX_BALLS))
 
         # Create host tournament in this group (host not yet claimed)
         await TournamentService.create_tournament(
@@ -258,7 +289,7 @@ async def on_menu_start_tourn(callback: CallbackQuery, bot: Bot):
             group_chat_id=chat_id,
             creator_id=user.id,
             host_id=None,
-            max_balls=36
+            max_balls=default_balls
         )
 
         await callback.answer("Host Tournament created! Claim host role below.", show_alert=False)
@@ -297,12 +328,16 @@ async def cmd_start_solo_direct(message: Message, bot: Bot):
     if message.chat.type == "private":
         await reply_command(message, "⚠️ Tournaments can only be started in a group chat! Add me to a group and try again.")
         return
+    user = message.from_user
+    allowed, deny_msg, sys_s = await _check_launch_gate("solo", user.id, user.username or "")
+    if not allowed:
+        await reply_command(message, deny_msg)
+        return
     chat_id = message.chat.id
     if message.chat.type in ["group", "supergroup"] and await has_active_group_session(chat_id):
         await reply_command(message, "⚠️ A tournament or match is already active in this group! Use /cancel first.")
         return
 
-    user = message.from_user
     username = resolve_player_name(user)
 
     if not await MediaService.ensure_dm_open(bot, user.id):
@@ -317,6 +352,7 @@ async def cmd_start_solo_direct(message: Message, bot: Bot):
     args = (message.text or "").split(maxsplit=1)
     t_id = f"solo_{uuid.uuid4().hex[:6]}"
     t_name = args[1] if len(args) > 1 else f"Solo Cup #{t_id[-4:]}"
+    default_balls = int(sys_s.get("max_balls", settings.DEFAULT_MAX_BALLS))
 
     await TournamentService.create_tournament(
         tournament_id=t_id,
@@ -325,7 +361,7 @@ async def cmd_start_solo_direct(message: Message, bot: Bot):
         mode="solo",
         group_chat_id=chat_id,
         creator_id=user.id,
-        max_balls=36
+        max_balls=default_balls
     )
     await TournamentService.register_player(t_id, user.id, username)
     await SoloTournamentService.start_countdown(t_id, bot, chat_id)
@@ -337,18 +373,23 @@ async def cmd_start_tournament_direct(message: Message, bot: Bot):
     if message.chat.type == "private":
         await reply_command(message, "⚠️ Tournaments can only be started in a group chat! Add me to a group and try again.")
         return
+    user = message.from_user
+    allowed, deny_msg, sys_s = await _check_launch_gate("host", user.id, user.username or "")
+    if not allowed:
+        await reply_command(message, deny_msg)
+        return
     from bot.services.media_service import MediaService
     chat_id = message.chat.id
     if message.chat.type in ["group", "supergroup"] and await has_active_group_session(chat_id):
         await reply_command(message, "⚠️ A tournament or match is already active in this group! Use /cancel first.")
         return
 
-    user = message.from_user
     username = resolve_player_name(user)
 
     args = (message.text or "").split(maxsplit=1)
     t_id = f"tourn_{uuid.uuid4().hex[:6]}"
     t_name = args[1] if len(args) > 1 else f"Premier Trophy #{t_id[-4:]}"
+    default_balls = int(sys_s.get("max_balls", settings.DEFAULT_MAX_BALLS))
 
     await TournamentService.create_tournament(
         tournament_id=t_id,
@@ -358,7 +399,7 @@ async def cmd_start_tournament_direct(message: Message, bot: Bot):
         group_chat_id=chat_id,
         creator_id=user.id,
         host_id=None,
-        max_balls=36
+        max_balls=default_balls
     )
 
     keyboard = get_claim_host_keyboard(t_id)
@@ -387,17 +428,13 @@ async def cmd_cancel_group_tournament(message: Message, bot: Bot):
     async def _persist_cancelled_matches(cancelled_list):
         if not cancelled_list:
             return
-        await GameService.flush_pending_balls()
         active_db = await db.load("active_matches")
         active_dirty = False
-        matches_db = await db.load("matches")
         for m in cancelled_list:
             if isinstance(active_db, dict) and active_db.pop(m.match_id, None) is not None:
                 active_dirty = True
-            matches_db[m.match_id] = m.model_dump()
         if active_dirty:
             await db.save("active_matches", active_db)
-        await db.save("matches", matches_db)
 
     if message.chat.type == "private":
         cancelled = []
@@ -489,7 +526,6 @@ async def cmd_help(message: Message):
         f"• /help - Show this complete command list\n"
         f"• /profile - View your profile and win rate\n"
         f"• /stats - Career stats (runs, avg, streaks)\n"
-        f"• /history - Your recent match results\n"
         f"• /leaderboard - Global rankings & top performers\n"
         f"• /tournaments - View tournaments available in this chat\n"
         f"• /mytournaments - View your joined tournaments\n"
@@ -510,7 +546,7 @@ async def cmd_help(message: Message):
         f"• /appoint_batsman - Appoint replacement batsman\n"
         f"• /hosttournaments - View your assigned tournaments\n"
         f"• /hostplayers - View tournament players\n"
-        f"• /hostmatches - View recent matches\n"
+        f"• /hostmatches - View ongoing live matches\n"
         f"• /hostannounce - Send group announcement\n"
         f"• /setgroup - Bind tournament to current group\n\n"
         f"👑 <b>ADMIN COMMANDS:</b>\n"
@@ -521,7 +557,7 @@ async def cmd_help(message: Message):
         f"• /cancel - Cancel ongoing group tournament/match\n"
         f"• /players - View registered players\n"
         f"• /hosts - Manage authorized hosts\n"
-        f"• /matches - View all system matches\n"
+        f"• /matches - View ongoing live matches\n"
         f"• /systemstats - Real-time system telemetry\n"
         f"• /delete - Reply to delete a bot message\n"
         f"• /start_bot - Enable bot\n"
@@ -805,6 +841,10 @@ async def cmd_challenge_bot(message: Message, bot: Bot):
 
     chat_id = message.chat.id
     user = message.from_user
+    allowed, deny_msg, sys_s = await _check_launch_gate("bot_1v1", user.id, user.username or "")
+    if not allowed:
+        await reply_command(message, deny_msg)
+        return
     username = resolve_player_name(user)
 
     is_group = message.chat.type in ["group", "supergroup"]
@@ -838,6 +878,7 @@ async def cmd_challenge_bot(message: Message, bot: Bot):
         overs = 2
         if len(args) > 1 and args[1].isdigit():
             overs = max(1, min(10, int(args[1])))
+        wickets_lim = int(sys_s.get("wickets_limit", settings.DEFAULT_WICKETS_LIMIT))
 
         match_id = f"bot1v1_{uuid.uuid4().hex[:6]}"
         # Randomize who bats first
@@ -859,7 +900,7 @@ async def cmd_challenge_bot(message: Message, bot: Bot):
             tournament_id=None,
             round_name=f"1v1 vs Bot ({overs} Ov)",
             max_balls=overs * 6,
-            wickets=1,
+            wickets=wickets_lim,
             mode="host",
             min_number=0,
             max_number=6,
@@ -872,8 +913,7 @@ async def cmd_live_score(message: Message, bot: Bot):
     """
     Anyone in the group can view the current live scorecard image + summary on demand via /score.
     """
-    if not GameService.active_matches:
-        await GameService.recover_active_matches()
+    await GameService.ensure_recovered()
 
     chat_id = message.chat.id
     target_match = None
@@ -1014,39 +1054,6 @@ async def _build_stats_text(user_id: int) -> str:
         f"🎖️ <b>Badges:</b> {badge_line}"
     )
 
-async def _build_history_text(user_id: int) -> str:
-    uid_str = str(user_id)
-    stats = await db.load("statistics")
-    user_stat = stats.get(uid_str) if isinstance(stats, dict) else None
-    recent = user_stat.get("recent_matches") if isinstance(user_stat, dict) else None
-    if isinstance(recent, list) and recent:
-        user_matches = recent[:5]
-    else:
-        matches_db = await db.load("matches")
-        active_db = await db.load("active_matches")
-        user_matches = []
-        for table_db in (active_db, matches_db):
-            if isinstance(table_db, dict):
-                user_matches.extend(
-                    m for m in table_db.values()
-                    if isinstance(m, dict) and (
-                        m.get("player1_id") == user_id
-                        or m.get("player2_id") == user_id
-                        or uid_str in (m.get("solo_player_stats") or {})
-                    )
-                )
-        user_matches.sort(key=lambda x: x.get("created_at", 0), reverse=True)
-        user_matches = user_matches[:5]
-    if not user_matches:
-        return "📜 <b>RECENT MATCH HISTORY</b>\n──────────\nNo matches played yet."
-    text = "📜 <b>RECENT MATCH HISTORY</b>\n──────────\n"
-    for m in user_matches:
-        p1 = html.escape(str(m.get("player1_username") or "P1").lstrip("@"))
-        p2 = html.escape(str(m.get("player2_username") or "P2").lstrip("@"))
-        result = html.escape(str(m.get("result_text") or m.get("status") or ""))
-        text += f"• <b>{p1}</b> vs <b>{p2}</b>\n  {result}\n\n"
-    return text
-
 @router.message(Command("profile"))
 async def cmd_profile(message: Message):
     target_id = await _resolve_stats_target_user_id(message)
@@ -1089,8 +1096,9 @@ async def cmd_card(message: Message, bot: Bot):
 
 @router.message(Command("history"))
 async def cmd_history(message: Message):
-    text = await _build_history_text(message.from_user.id)
-    await reply_command(message, text, reply_markup=get_profile_keyboard("history"), parse_mode="HTML")
+    stats_text = await _build_stats_text(message.from_user.id)
+    text = f"ℹ️ <i>Previous match details are not stored — showing your career stats.</i>\n\n{stats_text}"
+    await reply_command(message, text, reply_markup=get_profile_keyboard("stats"), parse_mode="HTML")
 
 @router.message(Command("leaderboard"))
 async def cmd_leaderboard(message: Message):
@@ -1241,8 +1249,13 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
         return
 
     if action == "history":
-        await callback.answer()
-        await _show_or_edit(callback, await _build_history_text(user.id), reply_markup=get_profile_keyboard("history"))
+        await callback.answer("Match history is disabled — showing career stats.")
+        stats_text = await _build_stats_text(user.id)
+        await _show_or_edit(
+            callback,
+            f"ℹ️ <i>Previous match details are not stored — showing your career stats.</i>\n\n{stats_text}",
+            reply_markup=get_profile_keyboard("stats"),
+        )
         return
 
     if action == "card":
@@ -1290,7 +1303,7 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
             f"• /challenge_bot – 1v1 vs Smart Bot\n"
             f"• /score – Live Scorecard Image\n"
             f"• /rules – Interactive Rule Book\n"
-            f"• /profile | /stats | /history\n"
+            f"• /profile | /stats | /card\n"
             f"• /leaderboard | /tournaments\n"
             f"• /start_solo | /start_tournament"
         )
@@ -1316,6 +1329,10 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
         return
 
     if action == "challenge_bot":
+        allowed, deny_msg, sys_s = await _check_launch_gate("bot_1v1", user.id, user.username or "")
+        if not allowed:
+            await callback.answer(deny_msg, show_alert=True)
+            return
         launch_key = ("bot", chat.id, user.id)
         if launch_key in _pending_launches:
             await callback.answer()
@@ -1340,6 +1357,8 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
         _pending_launches.add(launch_key)
         try:
             match_id = f"bot_{uuid.uuid4().hex[:8]}"
+            default_balls = int(sys_s.get("max_balls", settings.DEFAULT_MAX_BALLS))
+            wickets_lim = int(sys_s.get("wickets_limit", settings.DEFAULT_WICKETS_LIMIT))
             await callback.answer("🤖 Starting 1v1 vs Smart Bot!")
             await GameService.start_new_match(
                 match_id=match_id,
@@ -1349,8 +1368,8 @@ async def on_hub_action(callback: CallbackQuery, bot: Bot):
                 player2_username=BotPsychologyEngine.BOT_USERNAME,
                 group_chat_id=chat.id,
                 bot=bot,
-                max_balls=36,
-                wickets=1,
+                max_balls=default_balls,
+                wickets=wickets_lim,
                 mode="host",
                 min_number=0,
                 max_number=6

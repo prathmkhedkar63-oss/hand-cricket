@@ -36,8 +36,7 @@ def get_host_dashboard_keyboard(tournament_id: str = "") -> InlineKeyboardMarkup
         ],
         [
             InlineKeyboardButton(text="🔄 Reset Match", callback_data=f"host:reset_match:{tid}"),
-            InlineKeyboardButton(text="📊 View Scoreboard", callback_data=f"host:scoreboard:{tid}"),
-            InlineKeyboardButton(text="📜 Match History", callback_data=f"host:history:{tid}")
+            InlineKeyboardButton(text="📊 View Scoreboard", callback_data=f"host:scoreboard:{tid}")
         ],
         [
             InlineKeyboardButton(text="🏆 Declare Winner", callback_data=f"host:dec_winner:{tid}"),

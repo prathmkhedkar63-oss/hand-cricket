@@ -130,8 +130,11 @@ async def run_bot(bot: Bot, dp):
     from bot.bot_instance import setup_bot_commands
     await setup_bot_commands(bot, skip_if_unchanged=True)
 
-    # Recover any in-progress matches & solo tournament countdowns interrupted by restart
+    # Purge any legacy previous match/ball archives while keeping career stats & live games, then recover live games
     from bot.services.game_service import GameService
+    purge_summary = await GameService.purge_previous_match_data()
+    if any(purge_summary.values()):
+        logger.info(f"Purged stored previous match data: {purge_summary}")
     await GameService.recover_active_matches()
     await SoloTournamentService.recover_active_countdowns(bot)
 
@@ -222,7 +225,9 @@ async def memory_cleanup_worker():
     while True:
         await asyncio.sleep(sleep_secs)
         try:
-            res = perform_ram_cleanup(aggressive=False)
+            cached_s = db._cache.get("settings") if hasattr(db, "_cache") else None
+            wm = float(cached_s.get("ram_soft_watermark_mb", 250.0)) if isinstance(cached_s, dict) else 250.0
+            res = perform_ram_cleanup(aggressive=False, soft_watermark_mb=max(128.0, min(512.0, wm)))
             did_work = res["over_watermark"] or res["evicted"] > 0 or res["pruned"] > 0 or res["cleared_pil"]
             if not res["is_idle"] or did_work:
                 idle_streak = 0
@@ -271,7 +276,6 @@ async def main():
     try:
         await asyncio.gather(*tasks)
     finally:
-        await GameService.flush_pending_balls()
         await db.close()
         executor.shutdown(wait=False)
 

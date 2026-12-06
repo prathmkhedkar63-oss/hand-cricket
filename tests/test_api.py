@@ -153,17 +153,16 @@ async def test_webhook_broadcast_and_backup_download():
 
 
 @pytest.mark.asyncio
-async def test_match_detail_includes_unflushed_pending_balls():
+async def test_match_detail_reads_active_matches_only():
     from bot.services.game_service import GameService
     from database.json_manager import db
 
-    mid = "api_live_pending_test"
+    mid = "api_live_active_test"
     transport = ASGITransport(app=app)
     try:
-        matches = await db.load("matches")
-        matches[mid] = {"match_id": mid, "status": "in_progress", "created_at": 1.0}
-        await db.save("matches", matches)
-        GameService._pending_balls.append({"ball_id": "pending_live_1", "match_id": mid, "runs_scored": 6})
+        active = await db.load("active_matches")
+        active[mid] = {"match_id": mid, "status": "in_progress", "created_at": 1.0}
+        await db.save("active_matches", active)
 
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
             login_res = await ac.post("/api/auth/login", json={
@@ -173,30 +172,32 @@ async def test_match_detail_includes_unflushed_pending_balls():
             headers = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
             detail = await ac.get(f"/api/matches/{mid}", headers=headers)
             assert detail.status_code == 200
-            balls = detail.json()["ball_history"]
-            assert any(b.get("ball_id") == "pending_live_1" for b in balls)
+            assert detail.json()["match"]["match_id"] == mid
+            assert detail.json()["ball_history"] == []
     finally:
-        GameService._pending_balls = [b for b in GameService._pending_balls if b.get("match_id") != mid]
-        matches = await db.load("matches")
-        matches.pop(mid, None)
-        await db.save("matches", matches)
+        GameService.cleanup_match_cache(mid)
+        active = await db.load("active_matches")
+        active.pop(mid, None)
+        await db.save("active_matches", active)
 
 
 @pytest.mark.asyncio
-async def test_api_reads_and_archives_active_matches_split():
+async def test_api_reads_and_clears_active_matches_without_archiving():
     from bot.services.game_service import GameService
     from database.json_manager import db
     from game_engine.engine import GameEngine
 
     mid = "api_active_split_test"
+    mid_ovr = "api_override_split_test"
     match = GameEngine.create_match(mid, 101, "Alpha", 202, "Bravo", group_chat_id=101)
+    match_ovr = GameEngine.create_match(mid_ovr, 101, "Alpha", 202, "Bravo", group_chat_id=102)
     transport = ASGITransport(app=app)
     try:
         await GameService.save_match(match, flush_disk=True)
+        await GameService.save_match(match_ovr, flush_disk=True)
         active_disk = await db.load("active_matches")
-        matches_disk = await db.load("matches")
-        assert mid in active_disk
-        assert mid not in matches_disk
+        assert mid in active_disk and mid_ovr in active_disk
+        assert mid not in await db.load("matches")
 
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
             login_res = await ac.post("/api/auth/login", json={
@@ -216,18 +217,32 @@ async def test_api_reads_and_archives_active_matches_split():
             cancel_res = await ac.post(f"/api/matches/{mid}/cancel", headers=headers)
             assert cancel_res.status_code == 200
 
-        assert mid not in await db.load("active_matches")
-        archived = (await db.load("matches")).get(mid)
-        assert archived and archived["status"] == "abandoned"
+            ovr_res = await ac.post(
+                f"/api/matches/{mid_ovr}/override",
+                json={"winner_id": 101, "winner_username": "Alpha", "reason": "test"},
+                headers=headers,
+            )
+            assert ovr_res.status_code == 200
+
+        active_after = await db.load("active_matches")
+        matches_after = await db.load("matches")
+        assert mid not in active_after and mid_ovr not in active_after
+        assert mid not in matches_after and mid_ovr not in matches_after
     finally:
-        GameService.cleanup_match_cache(mid)
+        for clean_id in (mid, mid_ovr):
+            GameService.cleanup_match_cache(clean_id)
         active_disk = await db.load("active_matches")
-        if mid in active_disk:
-            active_disk.pop(mid, None)
+        dirty = False
+        for clean_id in (mid, mid_ovr):
+            if clean_id in active_disk:
+                active_disk.pop(clean_id, None)
+                dirty = True
+        if dirty:
             await db.save("active_matches", active_disk)
         matches_disk = await db.load("matches")
-        if mid in matches_disk:
+        if mid in matches_disk or mid_ovr in matches_disk:
             matches_disk.pop(mid, None)
+            matches_disk.pop(mid_ovr, None)
             await db.save("matches", matches_disk)
 
 

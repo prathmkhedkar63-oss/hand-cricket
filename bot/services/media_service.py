@@ -21,6 +21,8 @@ class MediaService:
     Sends pre-generated lightweight JPEG banners and MP4 clips, caching Telegram
     file_ids (both in-memory and persisted in settings DB) so restarts reuse 0 bandwidth.
     """
+    IMAGES_ENABLED: bool = True
+    VIDEOS_ENABLED: bool = True
     _file_id_cache: Dict[str, str] = {}
     _video_file_id_cache: Dict[str, str] = {}
     _video_path_cache: Dict[str, Optional[Path]] = {}
@@ -326,11 +328,19 @@ class MediaService:
         """
         if cls._is_chat_backed_off(chat_id):
             return None
+        rkw = cls._reply_kwargs(reply_to_message_id)
+        if not cls.IMAGES_ENABLED:
+            return await bot.send_message(
+                chat_id=chat_id,
+                text=caption,
+                reply_markup=reply_markup,
+                parse_mode="HTML",
+                **rkw,
+            )
         await cls._ensure_file_ids_hydrated(bot)
         img_path = cls.IMAGES.get(image_key)
         cached_id = cls._file_id_cache.get(image_key)
         has_file = bool(img_path and img_path.exists())
-        rkw = cls._reply_kwargs(reply_to_message_id)
 
         if cached_id or has_file:
             safe_cap, overflow = cls._safe_html_caption(caption)
@@ -415,8 +425,16 @@ class MediaService:
         """
         if cls._is_chat_backed_off(chat_id):
             return None
-        safe_cap, overflow = cls._safe_html_caption(caption)
         rkw = cls._reply_kwargs(reply_to_message_id)
+        if not cls.IMAGES_ENABLED:
+            return await bot.send_message(
+                chat_id=chat_id,
+                text=caption,
+                reply_markup=reply_markup,
+                parse_mode="HTML",
+                **rkw,
+            )
+        safe_cap, overflow = cls._safe_html_caption(caption)
         try:
             photo = BufferedInputFile(image_bytes, filename=filename)
             msg = await bot.send_photo(
@@ -479,8 +497,16 @@ class MediaService:
         """
         if cls._is_chat_backed_off(chat_id):
             return None
-        await cls._ensure_file_ids_hydrated(bot)
         rkw = cls._reply_kwargs(reply_to_message_id)
+        if not cls.VIDEOS_ENABLED:
+            return await bot.send_message(
+                chat_id=chat_id,
+                text=caption,
+                reply_markup=reply_markup,
+                parse_mode="HTML",
+                **rkw,
+            )
+        await cls._ensure_file_ids_hydrated(bot)
         candidates = cls.VIDEOS.get(video_key, [])
         available = [
             (name, None if name in cls._video_file_id_cache else cls._resolve_video_path(name))

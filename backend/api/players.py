@@ -47,10 +47,13 @@ async def get_player_details(user_id: int, auth: dict = Depends(verify_token)):
     if not user:
         raise HTTPException(status_code=404, detail="Player not found")
     stats = await db.get("statistics", str(user_id), {})
-    matches = await db.load_all_matches()
+    active_matches = await db.load("active_matches")
     participants = await db.load("participants")
 
-    user_matches = [m for m in matches.values() if m.get("player1_id") == user_id or m.get("player2_id") == user_id]
+    user_matches = [
+        m for m in (active_matches.values() if isinstance(active_matches, dict) else ())
+        if isinstance(m, dict) and (m.get("player1_id") == user_id or m.get("player2_id") == user_id)
+    ]
     joined_tournaments = [p["tournament_id"] for p in participants if p.get("user_id") == user_id]
 
     return {

@@ -188,6 +188,9 @@ class AuthMiddleware(BaseMiddleware):
             s_ver_key = (cur_db_id, ver_fn("settings")) if (has_ver and "settings" in cache_map) else None
             if sys_settings is not None:
                 bot_enabled = bool(sys_settings.get("bot_enabled", True))
+                if s_ver_key is None or s_ver_key != AuthMiddleware._settings_ver:
+                    from bot.services.settings_service import AdminSettingsService
+                    AdminSettingsService.apply_runtime(sys_settings)
                 if s_ver_key is not None:
                     AuthMiddleware._settings_ver = s_ver_key
                     AuthMiddleware._bot_enabled_cached = bot_enabled
@@ -196,6 +199,8 @@ class AuthMiddleware(BaseMiddleware):
             else:
                 sys_settings = await db.load("settings")
                 bot_enabled = bool(sys_settings.get("bot_enabled", True))
+                from bot.services.settings_service import AdminSettingsService
+                AdminSettingsService.apply_runtime(sys_settings)
                 if has_ver and "settings" in cache_map:
                     AuthMiddleware._settings_ver = (cur_db_id, ver_fn("settings"))
                     AuthMiddleware._bot_enabled_cached = bot_enabled

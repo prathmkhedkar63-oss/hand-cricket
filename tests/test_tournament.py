@@ -132,10 +132,21 @@ async def test_solo_force_start_and_countdown_registration():
     t = await db.get("tournaments", t_id)
     assert t["status"] == "active"
 
-    # Cancel any leftover countdown task just in case
+    # Cancel any leftover countdown task and clean test match from active_matches
     task = SoloTournamentService._running_countdowns.pop(t_id, None)
     if task and not task.done():
         task.cancel()
+    from bot.services.game_service import GameService
+    sr_mid = f"sr_{t_id}"
+    GameService.cleanup_match_cache(sr_mid)
+    active_m = await db.load("active_matches")
+    if sr_mid in active_m:
+        active_m.pop(sr_mid, None)
+        await db.save("active_matches", active_m)
+    tourns = await db.load("tournaments")
+    if t_id in tourns:
+        tourns.pop(t_id, None)
+        await db.save("tournaments", tourns)
 
 @pytest.mark.asyncio
 async def test_team_max_11_remove_swap_and_ball_batching():
@@ -177,12 +188,12 @@ async def test_team_max_11_remove_swap_and_ball_batching():
     teams = await HostTournamentService.get_teams(t_id)
     assert len(teams["Team A"]) == 10
 
-    # Verify zero-lag ball batching flush
+    # Verify zero previous ball_history writes on flush_pending_balls
     GameService._pending_balls.append({"ball_id": "batch_b1", "runs": 6})
     await GameService.flush_pending_balls()
     assert len(GameService._pending_balls) == 0
     history = await db.load("ball_history")
-    assert any(b.get("ball_id") == "batch_b1" for b in history)
+    assert not any(b.get("ball_id") == "batch_b1" for b in history)
 
 
 def test_solo_rotation_out_over_and_midover_bowler_takeover():
@@ -472,6 +483,7 @@ async def test_team_match_live_roster_names_toss_and_one_tap_appoint():
     finally:
         if live_match is not None:
             GameService.cleanup_match_cache(live_match.match_id)
+            await db.delete("active_matches", live_match.match_id)
         for tbl in ("tournaments", "teams"):
             d = await db.load(tbl)
             d.pop(t_id, None)
@@ -550,8 +562,10 @@ async def test_host_bugs_and_solo_countdown_recovery_fixes():
             p_bat.assert_not_awaited()
             assert m.first_innings.batsman_id == 1001
 
-        # 4. host:pause_match, host:resume_match, host:end_match, host:finish_tourn work cleanly
-        for act in ("pause_match", "resume_match", "end_match", "finish_tourn"):
+        # 4. host:pause_match, host:resume_match, host:end_match, host:dec_winner, host:finish_tourn work cleanly without "matches"
+        m.winner_id = 1001
+        m.winner_username = "A1"
+        for act in ("pause_match", "resume_match", "end_match", "dec_winner", "finish_tourn"):
             cb = MagicMock()
             cb.from_user = MagicMock(id=host_uid, username="MultiHost")
             cb.data = f"host:{act}:{t_id}"
@@ -560,10 +574,12 @@ async def test_host_bugs_and_solo_countdown_recovery_fixes():
             await on_host_callback(cb, mock_bot)
 
         assert match_id not in GameService.active_matches
-        saved_m = await db.get("matches", match_id)
-        assert saved_m["status"] == MatchStatus.COMPLETED.value
+        assert match_id not in await db.load("active_matches")
+        assert await db.get("matches", match_id) is None
         saved_t = await db.get("tournaments", t_id)
         assert saved_t["status"] == "completed"
+        assert saved_t["champion_id"] == 1001
+        assert saved_t["champion_username"] == "A1"
 
         # 5. SoloTournamentService recovers countdown_end_time=None without TypeError and caps caption length
         tournaments = await db.load("tournaments")
@@ -587,7 +603,7 @@ async def test_host_bugs_and_solo_countdown_recovery_fixes():
         assert "more player" in cap
     finally:
         GameService.cleanup_match_cache(match_id)
-        for tbl in ("tournaments", "teams", "hosts", "matches"):
+        for tbl in ("tournaments", "teams", "hosts", "active_matches", "matches"):
             d = await db.load(tbl)
             if isinstance(d, dict):
                 d.pop(t_id, None)
