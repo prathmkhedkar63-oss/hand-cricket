@@ -192,6 +192,8 @@ class JSONDatabaseManager:
             return None
         if self._pg_pool is not None:
             return self._pg_pool
+        if time.monotonic() < getattr(self, "_pg_retry_after", 0.0):
+            return None  # recent reconnect failure: serve from cache/JSON briefly instead of stalling
 
         if self._pg_init_lock is None:
             self._pg_init_lock = asyncio.Lock()
@@ -210,14 +212,16 @@ class JSONDatabaseManager:
                 connect_kwargs: Dict[str, Any] = {
                     "min_size": 1,
                     "max_size": 2,
-                    "max_inactive_connection_lifetime": 600.0,
+                    "max_inactive_connection_lifetime": 60.0,  # Neon/Supabase drop idle conns early; recycle before that
+                    "command_timeout": self.PG_OP_TIMEOUT,
+                    "timeout": 15.0,
                     "statement_cache_size": 0,  # Compatible with Supabase/PgBouncer transaction poolers
                 }
                 if "localhost" not in safe_host and "127.0.0.1" not in safe_host and "sslmode=" not in dsn:
                     connect_kwargs["ssl"] = "require"
-                pool = await asyncpg.create_pool(dsn, **connect_kwargs)
-                async with pool.acquire() as conn:
-                    await conn.execute(
+                pool = await asyncio.wait_for(asyncpg.create_pool(dsn, **connect_kwargs), timeout=25.0)
+                async with pool.acquire(timeout=self.PG_OP_TIMEOUT) as conn:
+                    await asyncio.wait_for(conn.execute(
                         """
                         CREATE TABLE IF NOT EXISTS bot_tables (
                             table_name TEXT PRIMARY KEY,
@@ -225,8 +229,9 @@ class JSONDatabaseManager:
                             updated_at DOUBLE PRECISION NOT NULL
                         )
                         """
-                    )
+                    ), timeout=self.PG_OP_TIMEOUT)
                 self._pg_pool = pool
+                self._pg_ever_connected = True
                 logger.info(f"Connected to external PostgreSQL database ({safe_host}, bot_tables ready).")
                 return self._pg_pool
             except Exception as e:
@@ -237,7 +242,11 @@ class JSONDatabaseManager:
                     )
                 else:
                     logger.error(f"External PostgreSQL connection failed for '{safe_host}', falling back to local JSON: {e}")
-                self._pg_failed = True
+                if getattr(self, "_pg_ever_connected", False):
+                    # Transient outage after a good connection: retry in 20s rather than disabling Postgres forever
+                    self._pg_retry_after = time.monotonic() + 20.0
+                else:
+                    self._pg_failed = True
                 return None
 
     async def init_external_db(self) -> bool:
@@ -276,6 +285,40 @@ class JSONDatabaseManager:
             except Exception:
                 pass
             self._pg_pool = None
+
+    PG_OP_TIMEOUT: float = 8.0
+
+    async def _reset_pg_pool(self):
+        """Drop a stalled/stale pool so the next call reconnects instead of hanging forever."""
+        pool, self._pg_pool = self._pg_pool, None
+        if pool is not None:
+            try:
+                pool.terminate()
+            except Exception:
+                try:
+                    await asyncio.wait_for(pool.close(), timeout=2.0)
+                except Exception:
+                    pass
+
+    async def _pg_fetch_payload(self, pool, table: str):
+        async def _op():
+            async with pool.acquire(timeout=self.PG_OP_TIMEOUT) as conn:
+                return await conn.fetchrow("SELECT payload FROM bot_tables WHERE table_name = $1", table)
+        return await asyncio.wait_for(_op(), timeout=self.PG_OP_TIMEOUT + 2.0)
+
+    async def _pg_upsert_payload(self, pool, table: str, payload_str: str, only_if_missing: bool = False):
+        conflict = "DO NOTHING" if only_if_missing else "DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at"
+        async def _op():
+            async with pool.acquire(timeout=self.PG_OP_TIMEOUT) as conn:
+                await conn.execute(
+                    f"""
+                    INSERT INTO bot_tables (table_name, payload, updated_at)
+                    VALUES ($1, $2::jsonb, $3)
+                    ON CONFLICT (table_name) {conflict}
+                    """,
+                    table, payload_str, time.time(),
+                )
+        await asyncio.wait_for(_op(), timeout=self.PG_OP_TIMEOUT + 2.0)
 
     def get_file_path(self, table: str) -> Path:
         return self.data_dir / f"{table}.json"
@@ -376,27 +419,18 @@ class JSONDatabaseManager:
             pool = await self._get_pg_pool()
             if pool is not None:
                 try:
-                    async with pool.acquire() as conn:
-                        row = await conn.fetchrow("SELECT payload FROM bot_tables WHERE table_name = $1", table)
-                        if row is not None:
-                            raw = row["payload"]
-                            data = json.loads(raw) if isinstance(raw, str) else raw
-                            return self._set_cache(table, data)
-                        # Missing table row: seed from local JSON or default schema
-                        data = self.load_sync(table)
-                        await conn.execute(
-                            """
-                            INSERT INTO bot_tables (table_name, payload, updated_at)
-                            VALUES ($1, $2::jsonb, $3)
-                            ON CONFLICT (table_name) DO NOTHING
-                            """,
-                            table,
-                            json.dumps(data, ensure_ascii=False),
-                            time.time(),
-                        )
+                    row = await self._pg_fetch_payload(pool, table)
+                    if row is not None:
+                        raw = row["payload"]
+                        data = json.loads(raw) if isinstance(raw, str) else raw
                         return self._set_cache(table, data)
+                    # Missing table row: seed from local JSON or default schema
+                    data = self.load_sync(table)
+                    await self._pg_upsert_payload(pool, table, json.dumps(data, ensure_ascii=False), only_if_missing=True)
+                    return self._set_cache(table, data)
                 except Exception as e:
-                    logger.warning(f"External DB load failed for '{table}', falling back to JSON: {e}")
+                    logger.warning(f"External DB load failed for '{table}', falling back to JSON: {e!r}")
+                    await self._reset_pg_pool()
 
             loop = asyncio.get_running_loop()
             data = await loop.run_in_executor(None, self.load_sync, table)
@@ -420,23 +454,12 @@ class JSONDatabaseManager:
                 return
             if pool is not None:
                 try:
-                    payload_str = payload_bytes.decode("utf-8")
-                    async with pool.acquire() as conn:
-                        await conn.execute(
-                            """
-                            INSERT INTO bot_tables (table_name, payload, updated_at)
-                            VALUES ($1, $2::jsonb, $3)
-                            ON CONFLICT (table_name) DO UPDATE
-                            SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at
-                            """,
-                            table,
-                            payload_str,
-                            time.time(),
-                        )
+                    await self._pg_upsert_payload(pool, table, payload_bytes.decode("utf-8"))
                     self._last_written_digest[table] = digest
                     return
                 except Exception as e:
-                    logger.warning(f"External DB save failed for '{table}', falling back to JSON: {e}")
+                    logger.warning(f"External DB save failed for '{table}', falling back to JSON: {e!r}")
+                    await self._reset_pg_pool()
 
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(None, self.save_sync, table, data, payload_bytes)
